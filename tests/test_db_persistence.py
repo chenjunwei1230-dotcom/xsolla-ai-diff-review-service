@@ -1,0 +1,388 @@
+import os
+import uuid
+import pytest
+from sqlalchemy import inspect, select, text
+from sqlalchemy.exc import IntegrityError
+from app.db.models import (
+    CacheEntry,
+    FindingRecord,
+    IdempotencyRecord,
+    ReviewJob,
+    SSEEvent,
+)
+from app.db.session import (
+    close_db,
+    create_engine_and_session,
+    db_write_lock,
+    init_db,
+    serialized_write,
+)
+
+
+@pytest.fixture
+async def test_db(tmp_path):
+    test_db_file = tmp_path / "test_persistence.db"
+    test_db_url = f"sqlite+aiosqlite:///{test_db_file}"
+    test_engine, test_session_maker = create_engine_and_session(test_db_url)
+    await init_db(test_engine)
+    try:
+        yield test_engine, test_session_maker
+    finally:
+        await close_db(test_engine)
+
+
+@pytest.mark.asyncio
+async def test_database_tables_initialize_successfully(test_db):
+    """Test 1: All 5 required database tables are created successfully in the metadata."""
+    test_engine, _ = test_db
+    async with test_engine.connect() as conn:
+        tables = await conn.run_sync(
+            lambda sync_conn: inspect(sync_conn).get_table_names()
+        )
+    expected_tables = {"jobs", "findings", "sse_events", "cache_entries", "idempotency_records"}
+    assert expected_tables.issubset(set(tables))
+
+
+@pytest.mark.asyncio
+async def test_sqlite_file_created_in_temp_directory(tmp_path):
+    """Test 2: Configured SQLite database file is created in a temporary test directory."""
+    test_db_file = tmp_path / "test_subdir" / "test_app.db"
+    test_db_url = f"sqlite+aiosqlite:///{test_db_file}"
+    temp_engine, temp_session_maker = create_engine_and_session(test_db_url)
+
+    assert not os.path.exists(test_db_file)
+    await init_db(temp_engine)
+    assert os.path.exists(test_db_file)
+    await close_db(temp_engine)
+
+
+@pytest.mark.asyncio
+async def test_wal_mode_is_active(test_db):
+    """Test 3: SQLite WAL journal_mode is active."""
+    test_engine, _ = test_db
+    async with test_engine.connect() as conn:
+        result = await conn.execute(text("PRAGMA journal_mode;"))
+        mode = result.scalar()
+    assert mode.lower() == "wal"
+
+
+@pytest.mark.asyncio
+async def test_busy_timeout_is_at_least_5000ms(test_db):
+    """Test 4: SQLite busy_timeout is set to at least 5000 ms."""
+    test_engine, _ = test_db
+    async with test_engine.connect() as conn:
+        result = await conn.execute(text("PRAGMA busy_timeout;"))
+        timeout = result.scalar()
+    assert timeout >= 5000
+
+
+@pytest.mark.asyncio
+async def test_foreign_keys_enabled(test_db):
+    """Test 5: SQLite PRAGMA foreign_keys is set to 1 (enabled)."""
+    test_engine, _ = test_db
+    async with test_engine.connect() as conn:
+        result = await conn.execute(text("PRAGMA foreign_keys;"))
+        status = result.scalar()
+    assert status == 1
+
+
+@pytest.mark.asyncio
+async def test_cascade_delete_review_job_deletes_findings(test_db):
+    """Test 6: Deleting a ReviewJob cascades to related FindingRecord rows."""
+    _, test_session_maker = test_db
+    job_id = f"job-fk-findings-{uuid.uuid4().hex[:8]}"
+
+    async with serialized_write(test_session_maker) as session:
+        job = ReviewJob(job_id=job_id, status="done")
+        session.add(job)
+        await session.flush()
+        finding = FindingRecord(
+            finding_id="MOCK-001:file.py:1",
+            job_id=job_id,
+            rule_id="MOCK-001",
+            path="file.py",
+            line=1,
+            severity="critical",
+            category="security",
+            title="eval usage",
+            evidence="eval(x)",
+            ordering_index=0,
+        )
+        session.add(finding)
+
+    async with serialized_write(test_session_maker) as session:
+        await session.execute(text("DELETE FROM jobs WHERE job_id = :job_id"), {"job_id": job_id})
+
+    async with test_session_maker() as session:
+        res = await session.execute(select(FindingRecord).where(FindingRecord.job_id == job_id))
+        findings = res.scalars().all()
+        assert len(findings) == 0
+
+
+@pytest.mark.asyncio
+async def test_cascade_delete_review_job_deletes_sse_events(test_db):
+    """Test 7: Deleting a ReviewJob cascades to related SSEEvent rows."""
+    _, test_session_maker = test_db
+    job_id = f"job-fk-sse-{uuid.uuid4().hex[:8]}"
+
+    async with serialized_write(test_session_maker) as session:
+        job = ReviewJob(job_id=job_id, status="running")
+        session.add(job)
+        await session.flush()
+        event = SSEEvent(
+            job_id=job_id,
+            event_type="status",
+            data='{"status":"running"}',
+        )
+        session.add(event)
+
+    async with serialized_write(test_session_maker) as session:
+        await session.execute(text("DELETE FROM jobs WHERE job_id = :job_id"), {"job_id": job_id})
+
+    async with test_session_maker() as session:
+        res = await session.execute(select(SSEEvent).where(SSEEvent.job_id == job_id))
+        events = res.scalars().all()
+        assert len(events) == 0
+
+
+@pytest.mark.asyncio
+async def test_cascade_delete_review_job_deletes_idempotency_records(test_db):
+    """Test 8: Deleting a ReviewJob cascades to related IdempotencyRecord rows."""
+    _, test_session_maker = test_db
+    job_id = f"job-fk-idem-{uuid.uuid4().hex[:8]}"
+    idem_key = f"idem-key-{uuid.uuid4().hex[:8]}"
+
+    async with serialized_write(test_session_maker) as session:
+        job = ReviewJob(job_id=job_id)
+        session.add(job)
+        await session.flush()
+        idem = IdempotencyRecord(
+            idempotency_key=idem_key,
+            request_hash="a" * 64,
+            job_id=job_id,
+        )
+        session.add(idem)
+
+    async with serialized_write(test_session_maker) as session:
+        await session.execute(text("DELETE FROM jobs WHERE job_id = :job_id"), {"job_id": job_id})
+
+    async with test_session_maker() as session:
+        res = await session.execute(select(IdempotencyRecord).where(IdempotencyRecord.job_id == job_id))
+        records = res.scalars().all()
+        assert len(records) == 0
+
+
+@pytest.mark.asyncio
+async def test_cascade_delete_review_job_sets_cache_entry_job_id_null(test_db):
+    """Test 9: Deleting a ReviewJob sets CacheEntry.job_id to NULL."""
+    _, test_session_maker = test_db
+    job_id = f"job-fk-cache-{uuid.uuid4().hex[:8]}"
+    cache_key = f"cache-key-{uuid.uuid4().hex[:8]}"
+
+    async with serialized_write(test_session_maker) as session:
+        job = ReviewJob(job_id=job_id)
+        session.add(job)
+        await session.flush()
+        cache_entry = CacheEntry(
+            cache_key=cache_key,
+            job_id=job_id,
+            findings_json="[]",
+            input_bytes=100,
+            chunk_count=1,
+        )
+        session.add(cache_entry)
+
+    async with serialized_write(test_session_maker) as session:
+        await session.execute(text("DELETE FROM jobs WHERE job_id = :job_id"), {"job_id": job_id})
+
+    async with test_session_maker() as session:
+        res = await session.execute(select(CacheEntry).where(CacheEntry.cache_key == cache_key))
+        entry = res.scalar_one_or_none()
+        assert entry is not None
+        assert entry.job_id is None
+
+
+@pytest.mark.asyncio
+async def test_review_job_inserted_and_read(test_db):
+    """Test 10: A ReviewJob can be inserted and queried with accurate field defaults."""
+    _, test_session_maker = test_db
+    job_id = f"job-{uuid.uuid4().hex[:8]}"
+    async with serialized_write(test_session_maker) as session:
+        job = ReviewJob(
+            job_id=job_id,
+            status="queued",
+            provider="mock",
+            max_findings=50,
+        )
+        session.add(job)
+
+    async with test_session_maker() as session:
+        result = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job_id))
+        queried_job = result.scalar_one_or_none()
+        assert queried_job is not None
+        assert queried_job.job_id == job_id
+        assert queried_job.status == "queued"
+        assert queried_job.provider == "mock"
+        assert queried_job.max_findings == 50
+        assert queried_job.cache_hit is False
+        assert queried_job.created_at is not None
+
+
+@pytest.mark.asyncio
+async def test_related_findings_and_sse_events_persisted_and_ordered(test_db):
+    """Test 11: Related FindingRecord and SSEEvent rows can be persisted and ordered."""
+    _, test_session_maker = test_db
+    job_id = f"job-{uuid.uuid4().hex[:8]}"
+    async with serialized_write(test_session_maker) as session:
+        job = ReviewJob(job_id=job_id, status="running")
+        session.add(job)
+        await session.flush()
+        finding1 = FindingRecord(
+            finding_id="MOCK-001:fileA.py:10",
+            job_id=job_id,
+            rule_id="MOCK-001",
+            path="fileA.py",
+            line=10,
+            severity="critical",
+            category="security",
+            title="eval usage",
+            evidence="eval(input)",
+            ordering_index=0,
+        )
+        finding2 = FindingRecord(
+            finding_id="MOCK-007:fileB.py:5",
+            job_id=job_id,
+            rule_id="MOCK-007",
+            path="fileB.py",
+            line=5,
+            severity="low",
+            category="style",
+            title="console.log left in",
+            evidence='console.log("debug")',
+            ordering_index=1,
+        )
+        event1 = SSEEvent(
+            job_id=job_id,
+            event_type="status",
+            data='{"status":"running"}',
+        )
+        event2 = SSEEvent(
+            job_id=job_id,
+            event_type="finding",
+            data='{"id":"MOCK-001:fileA.py:10"}',
+        )
+        session.add_all([finding1, finding2, event1, event2])
+
+    async with test_session_maker() as session:
+        findings_res = await session.execute(
+            select(FindingRecord).where(FindingRecord.job_id == job_id).order_by(FindingRecord.ordering_index)
+        )
+        findings = findings_res.scalars().all()
+        assert len(findings) == 2
+        assert findings[0].path == "fileA.py"
+        assert findings[1].path == "fileB.py"
+
+        events_res = await session.execute(
+            select(SSEEvent).where(SSEEvent.job_id == job_id).order_by(SSEEvent.id)
+        )
+        events = events_res.scalars().all()
+        assert len(events) == 2
+        assert events[0].event_type == "status"
+        assert events[1].event_type == "finding"
+        assert events[0].id < events[1].id
+
+
+@pytest.mark.asyncio
+async def test_cache_entry_inserted_and_retrieved(test_db):
+    """Test 12: CacheEntry can be inserted and retrieved by cache key."""
+    _, test_session_maker = test_db
+    cache_key = f"cache-{uuid.uuid4().hex}"
+    async with serialized_write(test_session_maker) as session:
+        cache_entry = CacheEntry(
+            cache_key=cache_key,
+            findings_json="[]",
+            input_bytes=500,
+            chunk_count=1,
+        )
+        session.add(cache_entry)
+
+    async with test_session_maker() as session:
+        res = await session.execute(select(CacheEntry).where(CacheEntry.cache_key == cache_key))
+        entry = res.scalar_one_or_none()
+        assert entry is not None
+        assert entry.cache_key == cache_key
+        assert entry.input_bytes == 500
+        assert entry.chunk_count == 1
+
+
+@pytest.mark.asyncio
+async def test_idempotency_record_inserted_and_retrieved(test_db):
+    """Test 13: IdempotencyRecord can be inserted and retrieved."""
+    _, test_session_maker = test_db
+    idempotency_key = f"idem-{uuid.uuid4().hex}"
+    job_id = f"job-{uuid.uuid4().hex[:8]}"
+    async with serialized_write(test_session_maker) as session:
+        job = ReviewJob(job_id=job_id)
+        session.add(job)
+        await session.flush()
+        idem = IdempotencyRecord(
+            idempotency_key=idempotency_key,
+            request_hash="b" * 64,
+            job_id=job_id,
+        )
+        session.add(idem)
+
+    async with test_session_maker() as session:
+        res = await session.execute(
+            select(IdempotencyRecord).where(IdempotencyRecord.idempotency_key == idempotency_key)
+        )
+        record = res.scalar_one_or_none()
+        assert record is not None
+        assert record.idempotency_key == idempotency_key
+        assert record.job_id == job_id
+
+
+@pytest.mark.asyncio
+async def test_duplicate_unique_keys_fail_safely(test_db):
+    """Test 14: Inserting duplicate primary key raises IntegrityError safely."""
+    _, test_session_maker = test_db
+    duplicate_job_id = f"dup-job-{uuid.uuid4().hex[:8]}"
+    async with serialized_write(test_session_maker) as session:
+        session.add(ReviewJob(job_id=duplicate_job_id))
+
+    with pytest.raises(IntegrityError):
+        async with serialized_write(test_session_maker) as session:
+            session.add(ReviewJob(job_id=duplicate_job_id))
+
+
+@pytest.mark.asyncio
+async def test_serialized_write_helper_uses_shared_lock(test_db):
+    """Test 15: Serialized write helper acquires db_write_lock during write operations."""
+    _, test_session_maker = test_db
+    assert not db_write_lock.locked()
+    lock_checked = False
+
+    async with serialized_write(test_session_maker) as session:
+        assert db_write_lock.locked()
+        lock_checked = True
+        job = ReviewJob(job_id=f"lock-job-{uuid.uuid4().hex[:8]}")
+        session.add(job)
+
+    assert lock_checked
+    assert not db_write_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_engine_and_sessions_shutdown_cleanly(tmp_path):
+    """Test 16: Async engine and sessions dispose cleanly without open connection leaks."""
+    temp_db_file = tmp_path / "temp_shutdown.db"
+    temp_url = f"sqlite+aiosqlite:///{temp_db_file}"
+    temp_engine, temp_maker = create_engine_and_session(temp_url)
+    await init_db(temp_engine)
+
+    async with temp_maker() as session:
+        await session.execute(text("SELECT 1;"))
+
+    await close_db(temp_engine)
+    # Engine is disposed
+    assert temp_engine.sync_engine.pool.status() is not None

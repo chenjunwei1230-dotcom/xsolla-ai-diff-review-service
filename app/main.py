@@ -1,7 +1,9 @@
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, status
 from fastapi.exceptions import RequestValidationError, HTTPException
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.config import settings
+from app.db.session import close_db, init_db
 from app.errors import (
     AppError,
     app_error_handler,
@@ -10,13 +12,25 @@ from app.errors import (
     unhandled_exception_handler,
 )
 
+
+@asynccontextmanager
+async def lifespan(app_instance: FastAPI):
+    await init_db()
+    try:
+        yield
+    finally:
+        await close_db()
+
+
 app = FastAPI(
     title="AI Diff Review Service",
     version=settings.version,
+    lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
     openapi_url=None
 )
+
 
 # Register Exception Handlers
 app.add_exception_handler(AppError, app_error_handler)

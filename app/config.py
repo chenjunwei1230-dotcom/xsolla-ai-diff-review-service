@@ -20,6 +20,11 @@ class Settings(BaseSettings):
     max_concurrent_jobs: int = 4
     rate_limit_per_minute: int = 30
 
+    # Database configuration
+    database_url: str = "sqlite+aiosqlite:///./data/app.db"
+    sqlite_busy_timeout: int = 5000
+
+
     # Monotonic clock anchor for uptime calculation
     startup_time: float = Field(default_factory=time.monotonic)
 
