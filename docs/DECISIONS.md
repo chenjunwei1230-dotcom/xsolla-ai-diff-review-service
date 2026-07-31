@@ -155,3 +155,19 @@ Unified diff payloads submitted to `POST /v1/reviews` must be validated strictly
 - **Non-Empty Hunk Body**: Every parsed hunk must contain at least one processable body line of `kind` in `("added", "removed", "context")`. A hunk header followed immediately by EOF, another header, or containing only `\ No newline at end of file` metadata raises `InvalidDiffError`.
 - **Strict Hunk Line-Count Validation**: At the end of every hunk, consumed old lines (`context` + `removed`) must equal `old_count`, and consumed new lines (`context` + `added`) must equal `new_count` declared in the `@@` header. Metadata lines count toward neither total. Any count discrepancy raises `InvalidDiffError`.
 - **File Raw-Text Isolation**: `ParsedFile.raw_text` for each file section contains exclusively that file's preamble lines, headers, and hunk lines, ensuring clean file-boundary chunking.
+
+---
+
+## ADR-010 — Provider Interface and Mock Rules Matching Engine
+
+**Status**: approved
+
+**Context**:
+Analysis requires an abstract provider interface allowing `MockProvider` and `LLMProvider` to evaluate parsed diffs independently of job management, persistence, or HTTP routing.
+
+**Decision**:
+- **Abstract Interface**: `BaseProvider` with `analyze(diff: ParsedDiff) -> list[Finding]`.
+- **Scope**: Evaluates `ParsedLine` objects where `kind == "added"`. Ignores context, removed, metadata, and header lines.
+- **MOCK-003 Concatenation Matching**: Matches quoted string literals (`'...'`, `"..."`, `` `...` ``) containing SQL keywords (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) that participate in `+` string concatenation on the same added line.
+- **MOCK-005 Strict Equality Exclusion**: Uses regex `r"(?<![=!])==(?!=)\s*null|(?<![=!])!=(?!=)\s*null"` to match `== null` and `!= null` while strictly excluding `=== null` and `!== null`.
+- **MOCK-INJ Inertness**: Matches injection phrases case-insensitively, returning findings with title `"prompt-injection content"` while leaving diff text completely inert.
