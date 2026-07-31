@@ -171,3 +171,17 @@ Analysis requires an abstract provider interface allowing `MockProvider` and `LL
 - **MOCK-003 Concatenation Matching**: Matches quoted string literals (`'...'`, `"..."`, `` `...` ``) containing SQL keywords (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) that participate in `+` string concatenation on the same added line.
 - **MOCK-005 Strict Equality Exclusion**: Uses regex `r"(?<![=!])==(?!=)\s*null|(?<![=!])!=(?!=)\s*null"` to match `== null` and `!= null` while strictly excluding `=== null` and `!== null`.
 - **MOCK-INJ Inertness**: Matches injection phrases case-insensitively, returning findings with title `"prompt-injection content"` while leaving diff text completely inert.
+
+---
+
+## ADR-011 — MOCK-004 Lexical Validation and Hunk-Gap Line Continuity
+
+**Status**: approved
+
+**Context**:
+Task 5 audit identified edge cases where property accesses / method calls (`promise.catch`, `obj?.catch`, `{ catch: ... }`, `catch() {}`) or non-contiguous diff hunk gaps could falsely trigger MOCK-004 empty catch findings.
+
+**Decision**:
+- **Property & Method Exclusion**: Property access (`.catch`, `?.catch`), identifiers, object keys (`{ catch: ... }`), and method declarations (`catch() {}`) are excluded from triggering MOCK-004.
+- **Hunk-Gap Continuity Enforcement**: When `_scan_catch_block` advances across physical lines, line numbers must be strictly contiguous (`next_line.new_line_number == current_line.new_line_number + 1`).
+- **Incomplete Diff Handling**: Missing diff content across non-contiguous hunk gaps makes the catch block incomplete, returning `False` without emitting a MOCK-004 finding.

@@ -234,15 +234,15 @@ Legend: `[ ]` = Not Started · `[/]` = In Progress · `[x]` = Done
   - Verify: Unit tested in `tests/test_mock_provider.py`.
   - Status: Done
 
-- [ ] **MOCK-004: Empty catch block → high / correctness / "swallowed exception"**
+- [x] **MOCK-004: Empty catch block → high / correctness / "swallowed exception"**
   - Expected: Added `catch` line followed by empty body (same-line or multi-line) triggers MOCK-004 on the added `catch` line.
-  - Verify: Task 5 implementation.
-  - Status: Not Started
+  - Verify: Task 5 implementation verified in `tests/test_mock_004.py`.
+  - Status: Done
 
-- [ ] **MOCK-004 ignores context-only catch lines**
+- [x] **MOCK-004 ignores context-only catch lines**
   - Expected: Existing catch line in diff context does NOT trigger MOCK-004.
-  - Verify: Task 5 implementation.
-  - Status: Not Started
+  - Verify: Task 5 implementation verified in `tests/test_mock_004.py`.
+  - Status: Done
 
 - [x] **MOCK-005: `== null` or `!= null` → medium / correctness / "loose null comparison"**
   - Expected: Added line with loose null comparison triggers MOCK-005.
