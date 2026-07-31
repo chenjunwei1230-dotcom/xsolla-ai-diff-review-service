@@ -323,15 +323,16 @@ Legend: `[ ]` = Not Started · `[/]` = In Progress · `[x]` = Done
   - Verify: Verified in `tests/test_finding_finalizer.py`.
   - Status: In Progress (Pipeline implementation completed in Task 6; API integration in Task 8)
 
-- [ ] **Diffs over 64 KiB split into chunks strictly on file boundaries**
+- [/] **Diffs over 64 KiB split into chunks strictly on file boundaries**
   - Expected: Diffs > 65,536 bytes split on file boundaries without splitting single files across chunks.
-  - Verify: Submit 70 KiB 2-file diff; assert `usage.chunks === 2`.
-  - Status: Not Started
+  - Verify: Verified unit & integration testing in `tests/test_diff_chunker.py`.
+  - Status: In Progress (Chunker engine completed in Task 7; API usage.chunks integration in Task 8)
 
-- [ ] **Single file over 64 KiB becomes its own chunk**
+- [/] **Single file over 64 KiB becomes its own chunk**
   - Expected: Single file > 65,536 bytes forms 1 isolated chunk.
-  - Verify: Submit 70 KiB 1-file diff; assert `usage.chunks === 1`.
-  - Status: Not Started
+  - Verify: Verified unit & integration testing in `tests/test_diff_chunker.py`.
+  - Status: In Progress (Chunker engine completed in Task 7; API usage.chunks integration in Task 8)
+
 
 ---
 

@@ -88,7 +88,8 @@ def parse_unified_diff(diff_text: str) -> ParsedDiff:
     if not diff_text or not isinstance(diff_text, str) or not diff_text.strip():
         raise InvalidDiffError("Diff payload is empty or whitespace-only.")
 
-    lines = diff_text.replace("\r\n", "\n").split("\n")
+    raw_physical_lines = diff_text.splitlines(keepends=True)
+    lines = [line.removesuffix("\r\n").removesuffix("\n") for line in raw_physical_lines]
     
     # Find all file header positions (lines starting with '--- ' followed eventually by '+++ ')
     # A valid file section requires '--- ' header, '+++ ' header, and at least one '@@ ' hunk header.
@@ -131,9 +132,6 @@ def parse_unified_diff(diff_text: str) -> ParsedDiff:
                 hunks=[]
             )
             
-            # Collect raw lines for this file section (including attributable preamble lines)
-            file_lines_raw = lines[section_start_index:i]
-            
             # Read hunks for this file
             while i < n:
                 curr_line = lines[i]
@@ -161,7 +159,6 @@ def parse_unified_diff(diff_text: str) -> ParsedDiff:
                         header_text=curr_line,
                         lines=[]
                     )
-                    file_lines_raw.append(curr_line)
                     i += 1
                     
                     curr_old_line = old_start
@@ -226,7 +223,6 @@ def parse_unified_diff(diff_text: str) -> ParsedDiff:
                                 f"Unparseable line in hunk body at line {i + 1}: '{hunk_line}'"
                             )
                         
-                        file_lines_raw.append(hunk_line)
                         i += 1
                     
                     # Validate hunk body: must contain at least one processable line
@@ -255,7 +251,7 @@ def parse_unified_diff(diff_text: str) -> ParsedDiff:
             if not parsed_file.hunks:
                 raise InvalidDiffError(f"No valid hunks found for file {effective_path}.")
                 
-            parsed_file.raw_text = "\n".join(file_lines_raw)
+            parsed_file.raw_text = "".join(raw_physical_lines[section_start_index:i])
             parsed_files.append(parsed_file)
             section_start_index = i
         elif line.startswith("+++ "):
@@ -265,5 +261,8 @@ def parse_unified_diff(diff_text: str) -> ParsedDiff:
 
     if not parsed_files:
         raise InvalidDiffError("Diff string contains no valid unified diff file sections.")
+
+    if section_start_index < n:
+        parsed_files[-1].raw_text += "".join(raw_physical_lines[section_start_index:n])
 
     return ParsedDiff(files=parsed_files)

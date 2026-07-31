@@ -515,3 +515,84 @@ def test_multi_file_diff_parsed_file_raw_text_is_file_local():
     assert "file2.py" in f2_raw
     assert "file1.py" not in f2_raw
 
+
+def test_parser_preserves_complete_lf_diff_exactly():
+    diff_text = (
+        "--- a/file1.py\n"
+        "+++ b/file1.py\n"
+        "@@ -1,1 +1,2 @@\n"
+        " line1\n"
+        "+line2\n"
+    )
+    parsed = parse_unified_diff(diff_text)
+    assert len(parsed.files) == 1
+    assert parsed.files[0].raw_text == diff_text
+
+
+def test_parser_preserves_complete_crlf_diff_exactly():
+    diff_text = (
+        "--- a/file1.py\r\n"
+        "+++ b/file1.py\r\n"
+        "@@ -1,1 +1,2 @@\r\n"
+        " line1\r\n"
+        "+line2\r\n"
+    )
+    parsed = parse_unified_diff(diff_text)
+    assert len(parsed.files) == 1
+    assert parsed.files[0].raw_text == diff_text
+
+
+def test_parser_preserves_mixed_lf_and_crlf_line_endings_exactly():
+    diff_text = (
+        "--- a/file1.py\r\n"
+        "+++ b/file1.py\n"
+        "@@ -1,1 +1,2 @@\r\n"
+        " line1\n"
+        "+line2\r\n"
+    )
+    parsed = parse_unified_diff(diff_text)
+    assert len(parsed.files) == 1
+    assert parsed.files[0].raw_text == diff_text
+
+
+def test_parser_preserves_final_trailing_newline():
+    diff_text = "--- a/f.py\n+++ b/f.py\n@@ -0,0 +1,1 @@\n+line\n"
+    parsed = parse_unified_diff(diff_text)
+    assert parsed.files[0].raw_text.endswith("\n")
+    assert parsed.files[0].raw_text == diff_text
+
+
+def test_parser_preserves_absence_of_final_trailing_newline():
+    diff_text = "--- a/f.py\n+++ b/f.py\n@@ -0,0 +1,1 @@\n+line"
+    parsed = parse_unified_diff(diff_text)
+    assert not parsed.files[0].raw_text.endswith("\n")
+    assert parsed.files[0].raw_text == diff_text
+
+
+def test_multi_file_partition_property():
+    d1 = "diff --git a/f1.py b/f1.py\r\n--- a/f1.py\r\n+++ b/f1.py\r\n@@ -0,0 +1,1 @@\r\n+line1\r\n"
+    d2 = "diff --git a/f2.py b/f2.py\n--- a/f2.py\n+++ b/f2.py\n@@ -0,0 +1,1 @@\n+line2\n"
+    full_diff = d1 + d2
+    parsed = parse_unified_diff(full_diff)
+    assert len(parsed.files) == 2
+    reconstructed = "".join(f.raw_text for f in parsed.files)
+    assert reconstructed == full_diff
+
+
+def test_git_preambles_attributed_exactly_once():
+    d1 = "diff --git a/f1.py b/f1.py\nindex 123..456 100644\n--- a/f1.py\n+++ b/f1.py\n@@ -0,0 +1,1 @@\n+a\n"
+    d2 = "diff --git a/f2.py b/f2.py\nindex 789..abc 100644\n--- a/f2.py\n+++ b/f2.py\n@@ -0,0 +1,1 @@\n+b\n"
+    full_diff = d1 + d2
+    parsed = parse_unified_diff(full_diff)
+    assert parsed.files[0].raw_text == d1
+    assert parsed.files[1].raw_text == d2
+
+
+def test_parsed_line_raw_line_free_of_terminators():
+    diff_crlf = "--- a/f.py\r\n+++ b/f.py\r\n@@ -0,0 +1,1 @@\r\n+const x = 1;\r\n"
+    parsed = parse_unified_diff(diff_crlf)
+    line = parsed.files[0].hunks[0].lines[0]
+    assert line.raw_line == "+const x = 1;"
+    assert not line.raw_line.endswith("\r")
+    assert not line.raw_line.endswith("\n")
+    assert line.content == "const x = 1;"

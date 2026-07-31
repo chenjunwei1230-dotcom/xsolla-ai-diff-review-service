@@ -206,3 +206,23 @@ Finding objects collected from provider analysis must be deduplicated, determini
   - Validates `max_findings` internally: rejects `bool` and non-integers with `TypeError`, rejects negative integers with `ValueError`.
   - `max_findings = 0` returns an empty list `[]` after completing deduplication and ordering.
   - Applies truncation `[:max_findings]` only after deduplication and ordering.
+
+---
+
+## ADR-013 — Deterministic File-Boundary Diff Chunking & Raw-Text Fidelity Orchestration
+
+**Status**: approved
+
+**Context**:
+Diffs over 64 KiB (65,536 bytes) must be split into chunks of at most 64 KiB strictly on file boundaries. A single file over 64 KiB must become its own chunk. Chunking must produce findings identical to an unchunked scan.
+
+**Decision**:
+- **Raw-Text Preservation**: Semantic parsing isolates logical diff lines for path/hunk processing, while `ParsedFile.raw_text` preserves exact original submitted characters (LF, CRLF, mixed line endings, preambles, headers, hunks, body, metadata, trailing newlines).
+- **Partition Property**: `"".join(file.raw_text for file in parsed_diff.files) == original_diff_text` holds for all valid parsed diffs.
+- **Exact Concatenation & No Invented Separators**: File sections are combined using `"".join(f.raw_text for f in files)` without inserting synthetic separators or altering byte counts.
+- **UTF-8 Byte Measurement**: Chunk sizes use exact UTF-8 encoded bytes (`len(raw_text.encode("utf-8"))`). CRLF counts as 2 bytes per line ending, LF counts as 1 byte, Unicode uses exact UTF-8 byte length.
+- **Original-Order Greedy Packing**: Files are packed into chunks greedily in original order without reordering.
+- **File-Boundary Integrity**: A `ParsedFile` is never split across chunks. All hunks and lines of a file remain together.
+- **Oversized Single-File Isolation**: Single files with UTF-8 size > 65,536 bytes are emitted as isolated single-file chunks (`oversized_single_file = True`).
+- **Global Finalization**: `analyze_diff_in_chunks` scans all chunks with the provider, combines raw findings, and applies `finalize_findings` once at the end, guaranteeing finding identity across chunking boundaries.
+- **Validation Policy**: `chunk_parsed_diff` returns `[]` for empty diffs, requires `chunk_bytes` to be a positive non-boolean integer, raising `TypeError` for `bool`/non-int and `ValueError` for `<= 0`.
