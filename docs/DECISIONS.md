@@ -1,0 +1,143 @@
+# Architecture Decision Log
+
+This log records significant technology, architecture, and project interpretation choices for the AI Diff Review Service.
+
+Each entry states the decision, rationale, trade-offs, and verification method.
+
+Status values: `approved` · `proposed` · `superseded` · `rejected`
+
+---
+
+## ADR-001 — Authoritative Source of Truth
+
+**Status**: approved
+
+**Context**:
+Multiple documentation files exist (`docs/CONTRACT-CHECKLIST.md`, `docs/ARCHITECTURE.md`, `docs/TASKS.md`, `SUBMISSION.md`).
+
+**Decision**:
+`CANDIDATE-TASK.md` is the sole authoritative specification for this project. No implementation choice or project interpretation is described as an explicit contract requirement unless `CANDIDATE-TASK.md` mandates it. All implementation decisions where the contract is unspecified are explicitly labeled as project interpretations.
+
+---
+
+## ADR-002 — Technology Stack and Application Architecture
+
+**Status**: approved
+
+**Context**:
+The service requires asynchronous processing, low latency, persistent storage, and contract compliance within a zero-cost single-process deployment model.
+
+**Decision**:
+- Runtime: Python 3.12
+- Framework: FastAPI
+- Configuration: Pydantic `BaseSettings`
+- ORM: Async SQLAlchemy with `aiosqlite`
+- Database: SQLite (file-backed)
+- Test Framework: Pytest with `pytest-asyncio` and `httpx`
+- Process Architecture: Single deployable application process running under **exactly one Uvicorn worker**.
+- Package Directory: `app/` (used consistently across codebase and documentation).
+
+---
+
+## ADR-003 — Persistence, SQLite WAL Mode, and Database Write Serialization
+
+**Status**: approved
+
+**Context**:
+SQLite is used for persistent storage. Up to 4 jobs process concurrently, writing findings and SSE events asynchronously.
+
+**Decision**:
+- Enable Write-Ahead Logging mode (`PRAGMA journal_mode=WAL`).
+- Configure a non-zero busy timeout (`PRAGMA busy_timeout=5000`).
+- **Serialize all database write transactions using an application-level `asyncio.Lock`**.
+- Keep database transactions short and tightly scoped.
+- Read database file path from environment configuration (`DATABASE_URL`).
+- Require a persistent disk volume for SQLite file storage in production deployment.
+
+**Trade-offs & Concurrency Reality**:
+- WAL mode permits concurrent readers alongside one writer, but **WAL mode does NOT permit multiple concurrent writers**.
+- Without application-level write serialization, concurrent asyncio tasks attempting writes simultaneously trigger `sqlite3.OperationalError: database is locked`. Wrapping write sessions in `asyncio.Lock` guarantees single-writer safety without blocking async read handlers.
+
+---
+
+## ADR-004 — Request Body Validation & Error Envelope Interpretation
+
+**Status**: approved
+
+**Context**:
+`POST /v1/reviews` requires strict error mapping for invalid payloads. `CANDIDATE-TASK.md` specifies `invalid_json` (400), `payload_too_large` (413), and `invalid_diff` (422), but does not explicitly detail error codes for invalid `options.provider` or invalid `options.maxFindings`.
+
+**Decision & Interpretation**:
+- Malformed JSON body → HTTP `400` with `code: "invalid_json"`.
+- Unsupported `provider` value (not `"mock"` or `"llm"`) → HTTP `400` with `code: "invalid_json"`. (*Project Interpretation*)
+- `maxFindings` that is not an integer or is negative → HTTP `400` with `code: "invalid_json"`. (*Project Interpretation*)
+- `maxFindings: 0` is allowed, returning HTTP `202 queued` and producing an empty findings list upon completion.
+- Missing, empty, or unparseable `diff` string → HTTP `422` with `code: "invalid_diff"`.
+- Payload size > 1 MiB (1,048,576 bytes) → HTTP `413` with `code: "payload_too_large"`.
+- Unknown body fields are ignored.
+
+---
+
+## ADR-005 — MOCK-004 Empty Catch Block Detection
+
+**Status**: approved
+
+**Context**:
+`CANDIDATE-TASK.md` defines MOCK-004: *"empty catch block (may span lines; report the `catch` line)"*. Rules apply to added lines only.
+
+**Decision & Interpretation**:
+- The reported `catch` line **must itself be an added line (`+`)**. A context-only `catch` line does NOT trigger the rule.
+- The parser inspects subsequent added (`+`) and context (` `) lines within the same file to determine whether the catch block body is empty.
+- The finding reports the **new-file line number of the added `catch` line**.
+- Supports both same-line (`catch (e) {}`) and multi-line empty catch blocks.
+
+---
+
+## ADR-006 — Server-Sent Events (SSE) Payloads, Authentication, and Stream Replay
+
+**Status**: approved
+
+**Context**:
+`GET /v1/reviews/{jobId}/stream` requires event streaming and finished-job stream replay.
+
+**Decision & Interpretation**:
+- **Authentication**: `GET /v1/reviews/{jobId}/stream` requires `Authorization: Bearer <token>` (HTTP `401` on failure).
+- **Event Data Payloads** (*Project Interpretation*):
+  - `status` event data: `{"status": "<job status>"}` (e.g. `{"status": "running"}`).
+  - `finding` event data: complete `Finding` JSON object.
+  - `done` event data: exact total and usage object mandated by contract `{"total": <count>, "usage": {...}}`.
+- **Running Job Streaming**:
+  1. Replay already persisted events in sequence order.
+  2. Track last emitted sequence ID.
+  3. Query new events with sequence ID > last emitted ID.
+  4. Continue streaming until `done` or `failed` terminal status.
+  5. Guarantee no duplicate event emission to any single connection.
+- **Finished Job Streaming**: Query all events from `sse_events` table ordered by sequence ID, replay identically, and close connection.
+
+---
+
+## ADR-007 — Async Job Execution & Concurrency Limit (No External Broker)
+
+**Status**: approved
+
+**Context**:
+Jobs process asynchronously with a maximum of 4 concurrent jobs.
+
+**Decision**:
+- Use `asyncio.create_task` with an `asyncio.Semaphore(4)`.
+- No external message broker (Redis, Celery, ARQ).
+- A 5th queued job returns `202 queued` and waits on the semaphore without failing.
+
+---
+
+## ADR-008 — In-Process Rate Limiting
+
+**Status**: approved
+
+**Context**:
+30 submissions per minute on `POST /v1/reviews`.
+
+**Decision**:
+- In-process sliding-window rate limiter using `asyncio.Lock` and request timestamps.
+- Excess submissions return HTTP `429` with `code: "rate_limited"` and `Retry-After` header as an integer rounded up (`math.ceil`), >= 1.
+- GET endpoints (`GET /v1/reviews/{jobId}`, `GET /v1/reviews/{jobId}/stream`, `/health`, `/spec`) are never rate limited.
