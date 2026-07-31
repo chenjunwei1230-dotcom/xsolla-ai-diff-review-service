@@ -308,20 +308,20 @@ Legend: `[ ]` = Not Started · `[/]` = In Progress · `[x]` = Done
 
 ## 6. Ordering, Deduplication, and Chunking
 
-- [ ] **Findings ordered by `path` (lexicographic), `line` (ascending), `ruleId` (lexicographic)**
+- [/] **Findings ordered by `path` (lexicographic), `line` (ascending), `ruleId` (lexicographic)**
   - Expected: Ordering strictly follows `(path, line, ruleId)`.
-  - Verify: Submit multi-file, multi-rule diff; assert findings array matches sort order.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_finding_finalizer.py`.
+  - Status: In Progress (Pipeline implementation completed in Task 6; API integration in Task 8)
 
-- [ ] **Deduplication by `id` (`<ruleId>:<path>:<line>`)**
+- [/] **Deduplication by `id` (`<ruleId>:<path>:<line>`)**
   - Expected: Duplicate findings sharing exact `id` are removed.
-  - Verify: Submit diff triggering same rule twice on same line; assert single finding.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_finding_finalizer.py`.
+  - Status: In Progress (Pipeline implementation completed in Task 6; API integration in Task 8)
 
-- [ ] **`maxFindings` truncates ordered list while `usage` reflects full scan**
+- [/] **`maxFindings` truncates ordered list while `usage` reflects full scan**
   - Expected: Result list length <= `maxFindings`, while `usage.inputBytes` and `usage.chunks` reflect full diff scan.
-  - Verify: Submit diff with 10 findings; set `maxFindings: 3`; assert 3 findings returned, `usage` reflects full scan.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_finding_finalizer.py`.
+  - Status: In Progress (Pipeline implementation completed in Task 6; API integration in Task 8)
 
 - [ ] **Diffs over 64 KiB split into chunks strictly on file boundaries**
   - Expected: Diffs > 65,536 bytes split on file boundaries without splitting single files across chunks.

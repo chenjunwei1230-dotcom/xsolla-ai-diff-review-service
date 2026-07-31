@@ -185,3 +185,24 @@ Task 5 audit identified edge cases where property accesses / method calls (`prom
 - **Property & Method Exclusion**: Property access (`.catch`, `?.catch`), identifiers, object keys (`{ catch: ... }`), and method declarations (`catch() {}`) are excluded from triggering MOCK-004.
 - **Hunk-Gap Continuity Enforcement**: When `_scan_catch_block` advances across physical lines, line numbers must be strictly contiguous (`next_line.new_line_number == current_line.new_line_number + 1`).
 - **Incomplete Diff Handling**: Missing diff content across non-contiguous hunk gaps makes the catch block incomplete, returning `False` without emitting a MOCK-004 finding.
+
+---
+
+## ADR-012 — Shared Finding Finalization Pipeline (Deduplication, Ordering, maxFindings, and Full Scan)
+
+**Status**: approved
+
+**Context**:
+Finding objects collected from provider analysis must be deduplicated, deterministically ordered, and truncated by `maxFindings` in a unified pipeline (`app/services/finding_finalizer.py`) that guarantees identical results for polling and SSE streaming.
+
+**Decision**:
+- **Full Provider Scan Guarantee**: Provider analysis (`BaseProvider.analyze`) executes to completion over the full parsed diff payload. `maxFindings` is never passed into or evaluated within provider scan logic.
+- **Exact Deduplication & Conflict Policy**: Deduplicates by exact case-sensitive string equality on `Finding.id` (`<ruleId>:<path>:<line>`). When duplicate IDs are encountered, the first complete finding object in discovery order is preserved and subsequent duplicates are discarded without field merging.
+- **Deterministic Ordering**: Sorts unique findings strictly by `(f.path, f.line, f.ruleId)`:
+  - `path`: lexicographic ascending (case-sensitive Unicode code point order).
+  - `line`: numeric ascending (e.g. line 2 < line 10).
+  - `ruleId`: lexicographic ascending (case-sensitive Unicode code point order).
+- **`maxFindings` Validation & Truncation**:
+  - Validates `max_findings` internally: rejects `bool` and non-integers with `TypeError`, rejects negative integers with `ValueError`.
+  - `max_findings = 0` returns an empty list `[]` after completing deduplication and ordering.
+  - Applies truncation `[:max_findings]` only after deduplication and ordering.
