@@ -165,10 +165,11 @@ Legend: `[ ]` = Not Started · `[/]` = In Progress · `[x]` = Done
   - Verify: Send `{"diff": ""}`; assert `422` + `code: "invalid_diff"`.
   - Status: Not Started
 
-- [ ] **`diff` not parseable as unified diff → 422 invalid_diff**
+- [/] **`diff` not parseable as unified diff → 422 invalid_diff**
   - Expected: Non-diff string → HTTP `422` with `code: "invalid_diff"`.
   - Verify: Send `{"diff": "invalid text"}`; assert `422` + `code: "invalid_diff"`.
-  - Status: Not Started
+  - Status: In Progress (Parser engine & strict validation completed in Task 3; API integration in Task 8)
+
 
 - [ ] **Unknown body fields are ignored**
   - Expected: Extra fields do not cause error.

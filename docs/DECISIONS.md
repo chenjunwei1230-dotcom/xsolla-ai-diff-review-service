@@ -141,3 +141,17 @@ Jobs process asynchronously with a maximum of 4 concurrent jobs.
 - In-process sliding-window rate limiter using `asyncio.Lock` and request timestamps.
 - Excess submissions return HTTP `429` with `code: "rate_limited"` and `Retry-After` header as an integer rounded up (`math.ceil`), >= 1.
 - GET endpoints (`GET /v1/reviews/{jobId}`, `GET /v1/reviews/{jobId}/stream`, `/health`, `/spec`) are never rate limited.
+
+---
+
+## ADR-009 — Strict Unified Diff Parser Validation & Raw-Text Isolation
+
+**Status**: approved
+
+**Context**:
+Unified diff payloads submitted to `POST /v1/reviews` must be validated strictly to prevent malformed, truncated, or incomplete diffs from causing silent line-number corruption.
+
+**Decision & Project Validation Rules**:
+- **Non-Empty Hunk Body**: Every parsed hunk must contain at least one processable body line of `kind` in `("added", "removed", "context")`. A hunk header followed immediately by EOF, another header, or containing only `\ No newline at end of file` metadata raises `InvalidDiffError`.
+- **Strict Hunk Line-Count Validation**: At the end of every hunk, consumed old lines (`context` + `removed`) must equal `old_count`, and consumed new lines (`context` + `added`) must equal `new_count` declared in the `@@` header. Metadata lines count toward neither total. Any count discrepancy raises `InvalidDiffError`.
+- **File Raw-Text Isolation**: `ParsedFile.raw_text` for each file section contains exclusively that file's preamble lines, headers, and hunk lines, ensuring clean file-boundary chunking.
