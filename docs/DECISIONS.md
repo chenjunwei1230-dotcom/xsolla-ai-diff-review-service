@@ -350,3 +350,27 @@ Task 11 implements the Server-Sent Events contract (`GET /v1/reviews/{jobId}/str
   - Race-free subscribe-before-query loop checks generation gap before sleeping and re-queries SQLite after wake without periodic timeout polling loops.
   - Idempotency replays do not append events or increment coordinator generation.
 - **Independent Follower SSE History**: Cache-copy and follower jobs write their own `FindingRecord` rows and `SSEEvent` histories under their own unique `job_id`.
+
+---
+
+## ADR-020 — Task 12 Sliding-Window Rate Limiting & Integer Retry-After Header
+
+**Status**: approved
+
+**Context**:
+Task 12 implements in-process sliding-window rate limiting for `POST /v1/reviews` enforcing the declared limit of 30 submissions per 60-second window, returning HTTP `429 rate_limited` with an integer `Retry-After` header when exceeded, while keeping all GET endpoints exempt.
+
+**Decision & Implementation**:
+- **Sliding-Window Engine (`app/core/rate_limiter.py`)**:
+  - `SlidingWindowRateLimiter`: Enforces limit of 30 requests in a rolling 60.0-second window using `time.monotonic()` (or an injectable `time_func` clock for deterministic test verification) and an `asyncio.Lock`.
+  - On request: purges timestamps older than `now - 60.0` seconds. If count >= 30, calculates `retry_after = max(1, math.ceil(60.0 - (now - oldest_timestamp)))` and returns `(False, retry_after)`. Otherwise records timestamp and returns `(True, None)`.
+- **Pre-Parsing Rate Limit Interception**:
+  - Executed at the very top of `submit_review` in `app/api/reviews.py` (after `AuthenticationMiddleware` validates Bearer token).
+  - Rate limiting runs before reading request body bytes or database transactions.
+  - If limit is exceeded, raises `RateLimitedError(retry_after=retry_after)` which returns HTTP 429, header `Retry-After: <integer>`, and error envelope `{"error": {"code": "rate_limited", "message": "Rate limit exceeded. Please wait before submitting another review."}}`.
+- **GET Endpoint Exemption**:
+  - `GET /v1/reviews/{jobId}`, `GET /v1/reviews/{jobId}/stream`, `/health`, and `/spec` are completely exempt from rate limiting and function normally even during POST rate limit breaches.
+- **Authentication Precedence**:
+  - `AuthenticationMiddleware` runs prior to route handlers. Unauthenticated POST requests return HTTP 401 `unauthorized` without consuming rate limiter slots.
+- **Lifespan Lifecycle & App State Integration**:
+  - `app.state.rate_limiter` is initialized during `create_app()` and `lifespan` in `app/main.py`, and reset during lifespan shutdown.

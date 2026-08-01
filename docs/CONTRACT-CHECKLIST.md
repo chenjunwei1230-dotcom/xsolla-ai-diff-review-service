@@ -381,20 +381,20 @@ Legend: `[ ]` = Not Started · `[/]` = In Progress · `[x]` = Done
 
 ## 9. Rate Limiting & Concurrency
 
-- [ ] **30 sustained POST /v1/reviews submissions per minute succeed**
+- [x] **30 sustained POST /v1/reviews submissions per minute succeed**
   - Expected: 30 requests in 60s return `202`.
-  - Verify: Submit 30 POST requests within 60s; assert all `202`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_rate_limiting.py`.
+  - Status: Done
 
-- [ ] **Submissions beyond limit return 429 with `Retry-After` integer header**
+- [x] **Submissions beyond limit return 429 with `Retry-After` integer header**
   - Expected: 31st request returns `429` with `code: "rate_limited"` and `Retry-After` header as integer >= 1.
-  - Verify: Submit 31st request; assert `429`, `code: "rate_limited"`, `Retry-After` integer header >= 1.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_rate_limiting.py`.
+  - Status: Done
 
-- [ ] **GET endpoints are never rate limited**
+- [x] **GET endpoints are never rate limited**
   - Expected: GET requests to `/v1/reviews/{jobId}`, stream, `/health`, `/spec` succeed even during rate limit breach.
-  - Verify: Exhaust POST rate limit; issue GET request; assert `200`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_rate_limiting.py`.
+  - Status: Done
 
 - [ ] **At least 4 jobs process concurrently**
   - Expected: 4 simultaneously submitted jobs enter `running` state concurrently.

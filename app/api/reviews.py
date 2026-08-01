@@ -9,6 +9,7 @@ from app.errors import (
     InvalidJsonError,
     NotFoundError,
     PayloadTooLargeError,
+    RateLimitedError,
 )
 from app.services.background_tasks import BackgroundTaskManager
 from app.services.cache_coordinator import CacheCoordinator
@@ -44,6 +45,13 @@ async def submit_review(request: Request) -> JSONResponse:
     commits queued ReviewJob, schedules background worker,
     and returns HTTP 202 {"jobId": "...", "status": "queued"}.
     """
+    # 0. Rate limiting enforcement for POST /v1/reviews
+    rate_limiter = getattr(request.app.state, "rate_limiter", None)
+    if rate_limiter:
+        allowed, retry_after = await rate_limiter.check_rate_limit()
+        if not allowed:
+            raise RateLimitedError(retry_after=retry_after)
+
     # 1. Read raw request body bytes exactly once
     body_bytes = await request.body()
 

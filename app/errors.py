@@ -4,9 +4,10 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 
-def create_error_response(status_code: int, code: str, message: str) -> JSONResponse:
+def create_error_response(status_code: int, code: str, message: str, headers: dict[str, str] | None = None) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
+        headers=headers,
         content={
             "error": {
                 "code": code,
@@ -17,10 +18,11 @@ def create_error_response(status_code: int, code: str, message: str) -> JSONResp
 
 
 class AppError(Exception):
-    def __init__(self, code: str, message: str, status_code: int = status.HTTP_400_BAD_REQUEST):
+    def __init__(self, code: str, message: str, status_code: int = status.HTTP_400_BAD_REQUEST, headers: dict[str, str] | None = None):
         self.code = code
         self.message = message
         self.status_code = status_code
+        self.headers = headers
         super().__init__(message)
 
 
@@ -55,8 +57,9 @@ class NotFoundError(AppError):
 
 
 class RateLimitedError(AppError):
-    def __init__(self, message: str = "Rate limited"):
-        super().__init__(code="rate_limited", message=message, status_code=status.HTTP_429_TOO_MANY_REQUESTS)
+    def __init__(self, message: str = "Rate limit exceeded. Please wait before submitting another review.", retry_after: int | None = None):
+        headers = {"Retry-After": str(retry_after)} if retry_after is not None else None
+        super().__init__(code="rate_limited", message=message, status_code=status.HTTP_429_TOO_MANY_REQUESTS, headers=headers)
 
 
 class InternalError(AppError):
@@ -69,7 +72,8 @@ async def app_error_handler(request: Request, exc: AppError) -> JSONResponse:
     return create_error_response(
         status_code=exc.status_code,
         code=exc.code,
-        message=exc.message
+        message=exc.message,
+        headers=exc.headers
     )
 
 

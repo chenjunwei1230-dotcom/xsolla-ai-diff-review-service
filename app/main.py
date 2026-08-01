@@ -15,6 +15,7 @@ from app.errors import (
     unhandled_exception_handler,
     validation_exception_handler,
 )
+from app.core.rate_limiter import SlidingWindowRateLimiter
 from app.services.background_tasks import BackgroundTaskManager
 from app.services.cache_coordinator import CacheCoordinator
 from app.services.sse_service import SseEventCoordinator
@@ -30,6 +31,11 @@ async def lifespan(app_instance: FastAPI):
     task_manager = BackgroundTaskManager(grace_period=5.0)
     cache_coordinator = CacheCoordinator()
     sse_coordinator = SseEventCoordinator()
+    rate_limiter = getattr(app_instance.state, "rate_limiter", None)
+    if rate_limiter is None:
+        rate_limiter = SlidingWindowRateLimiter(max_requests=settings.rate_limit_per_minute, window_seconds=60.0)
+        app_instance.state.rate_limiter = rate_limiter
+
     app_instance.state.task_manager = task_manager
     app_instance.state.cache_coordinator = cache_coordinator
     app_instance.state.sse_coordinator = sse_coordinator
@@ -40,6 +46,7 @@ async def lifespan(app_instance: FastAPI):
         # Shutdown coordinators & background task manager before disposing DB connections
         await sse_coordinator.clear()
         cache_coordinator.clear()
+        await rate_limiter.reset()
         await task_manager.shutdown()
         await close_db()
 
@@ -53,6 +60,7 @@ def create_app() -> FastAPI:
         redoc_url=None,
         openapi_url=None,
     )
+    application.state.rate_limiter = SlidingWindowRateLimiter(max_requests=settings.rate_limit_per_minute, window_seconds=60.0)
     application.add_middleware(AuthenticationMiddleware)
     application.add_exception_handler(AppError, app_error_handler)
     application.add_exception_handler(RequestValidationError, validation_exception_handler)

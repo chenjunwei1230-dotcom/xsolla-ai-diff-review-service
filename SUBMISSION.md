@@ -89,9 +89,14 @@ The following cross-cutting verification test suite has been executed:
   - Task 9 persistent result caching remains passing: resubmitting byte-identical `{diff, options}` returns HTTP 202 queued with a distinct new `jobId` and completes with `cacheHit: true`.
   - Process restart recovery preserves the idempotent `jobId` across restarts for `queued` and `running` jobs.
 - **SSE Stream Replay & Live Streaming** *(Task 11 Verified)*:
-  - 20 dedicated SSE automated tests passing in `tests/test_sse_streaming.py` (283 total suite tests passing).
+  - 20 dedicated SSE automated tests passing in `tests/test_sse_streaming.py`.
   - Verified `GET /v1/reviews/{jobId}/stream` requires Bearer auth, returns `text/event-stream`, streams events in exact sequence order (`status: queued`, `status: running`, `finding`, `status: done`, `done`), validates `Last-Event-ID` from raw scope headers with exact equality cursor matching, replays finished jobs identically, and handles true unbuffered ASGI incremental delivery, two-client simultaneous notifications, genuine ASGI disconnects, token identity cleanup, and App A -> App B -> App C lifespan restart recovery.
-- **Rate Limiting & Concurrency** *(Not yet verified)*
+- **POST Rate Limiting & Retry-After** *(Task 12 Verified)*:
+  - 6 dedicated rate limiting automated tests passing in `tests/test_rate_limiting.py` (289 total suite tests passing).
+  - Verified in-process sliding-window rate limiter enforcing 30 requests per minute on `POST /v1/reviews`.
+  - Verified 31st request returns HTTP 429 `rate_limited` with an integer `Retry-After` header >= 1.
+  - Verified all GET endpoints (`GET /v1/reviews/{jobId}`, `GET /v1/reviews/{jobId}/stream`, `/health`, `/spec`) remain exempt from rate limiting during POST limit breaches.
+  - Verified unauthenticated requests return HTTP 401 without consuming rate limit slots.
 
 ---
 
