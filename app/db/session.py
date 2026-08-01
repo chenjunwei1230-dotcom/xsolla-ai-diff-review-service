@@ -86,13 +86,14 @@ db_write_lock = _DbWriteLockProxy()
 
 
 @asynccontextmanager
-async def serialized_write(session_factory: async_sessionmaker[AsyncSession] = AsyncSessionLocal) -> AsyncGenerator[AsyncSession, None]:
+async def serialized_write(session_factory: Optional[async_sessionmaker[AsyncSession]] = None) -> AsyncGenerator[AsyncSession, None]:
     """
     Async context manager that acquires the single application write lock
     for the current event loop and yields an active session inside an auto-committed transaction block.
     """
+    factory = session_factory if session_factory is not None else AsyncSessionLocal
     async with get_db_write_lock():
-        async with session_factory() as session:
+        async with factory() as session:
             async with session.begin():
                 yield session
 

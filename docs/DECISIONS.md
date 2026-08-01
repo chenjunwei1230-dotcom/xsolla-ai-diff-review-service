@@ -320,3 +320,33 @@ Task 10 implements the persistent `Idempotency-Key` contract for `POST /v1/revie
 - **Scheduling-Failure Cleanup**: If background task submission fails, `reviews.py` cleans up the reserved job, releases in-flight coordinator locks, deletes the `IdempotencyRecord` matching `(idempotency_key == header_hash, job_id == failed_job_id)` and `CacheEntry` matching `(cache_key == cache_key, job_id == failed_job_id)` targeted specifically to the failed job, and updates the `ReviewJob` status to `failed`.
 - **Restart Recovery**: Interrupted jobs in `queued` or `running` state upon server restart are recovered upon subsequent replay requests under the same `jobId` without creating duplicate jobs.
 - **Scope Restriction**: Features designated for Task 11 (SSE enhancements, rate limiting adjustments, LLM integration, Docker containerization) are strictly excluded from Task 10.
+
+---
+
+## ADR-019 — Task 11 Server-Sent Events Persistence, Dedicated Streams Router, and Event-Driven Coordinator
+
+**Status**: approved
+
+**Context**:
+Task 11 implements the Server-Sent Events contract (`GET /v1/reviews/{jobId}/stream`), durable event replay using SQLite `sse_events`, strict `Last-Event-ID` cursor validation, event-driven live stream notifications without polling loops, and exact status sequences (`queued` -> `running` -> `finding` -> `status: done` -> `done`).
+
+**Decision & Implementation**:
+- **Dedicated Streams Router (`app/api/streams.py`)**: Isolated SSE streaming endpoint into `streams_router` (`GET /v1/reviews/{job_id}/stream`) to maintain clean separation from `reviews.py`.
+- **Atomic State and Event Persistence**: Every job status change (`queued`, `running`, `done`, `failed`) and finding insertion writes `ReviewJob` state and `SSEEvent` rows inside a single `serialized_write()` database transaction block before notifying live stream listeners.
+- **Exact Event Payload Schemas & Sequence**:
+  - `status`: `{"status": "queued" | "running" | "done" | "failed"}`
+  - `finding`: Full `Finding` JSON object using exact public GET finding schema keys.
+  - `done`: `{"total": <count>, "usage": {"inputBytes": <int>, "chunks": <int>, "cacheHit": <bool>}}`
+  - Successful sequence: `status: queued` -> `status: running` -> 0..N `finding` -> `status: done` -> `done`.
+  - Failed sequence: `status: queued` -> `status: running` -> `status: failed`.
+- **Strict `Last-Event-ID` Cursor Grammar & Terminal Integrity**:
+  - Parsed directly from raw ASGI `scope["headers"]`. Accepts only a single non-empty value containing ASCII digits `0x30-0x39` (`'0'-'9'`). Rejects duplicate headers, empty values, whitespace, `+`, `-`, letters, or 64-bit overflow as HTTP 400 `invalid_json`.
+  - Validates positive cursors (`> 0`) before streaming: requires exact event ID to exist in `sse_events` and belong to `requested_job_id` (HTTP 400 `invalid_json`).
+  - Terminal integrity check: Requires exactly one terminal event existing at the very end of history. Returns HTTP 500 `internal` for corrupt or contradictory history. If cursor equals terminal event ID (`last_event_id == terminal_evt.id`), returns an empty stream closing immediately.
+- **Versioned Event-Driven Coordinator (`SseEventCoordinator`)**:
+  - Owned by `app.state.sse_coordinator`. Tracks per-job `JobStreamChannel` with `asyncio.Condition` and generation counters (`channel.generation`).
+  - Uses `SubscriptionToken` containing exact channel identity for safe unsubscription.
+  - `notify_job_event` increments generation and notifies all condition waiters after transaction commit.
+  - Race-free subscribe-before-query loop checks generation gap before sleeping and re-queries SQLite after wake without periodic timeout polling loops.
+  - Idempotency replays do not append events or increment coordinator generation.
+- **Independent Follower SSE History**: Cache-copy and follower jobs write their own `FindingRecord` rows and `SSEEvent` histories under their own unique `job_id`.

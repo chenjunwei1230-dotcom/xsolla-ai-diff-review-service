@@ -76,7 +76,7 @@ class Provider(ABC):
 
 ## Cross-Cutting Verification
 
-- **Status**: Verified Tasks 1–10 (263 automated unit/integration tests passing).
+- **Status**: Verified Tasks 1–11 (276 automated unit/integration tests passing).
 
 The following cross-cutting verification test suite has been executed:
 
@@ -85,11 +85,12 @@ The following cross-cutting verification test suite has been executed:
 - **Mock Rule Determinism** *(Task 4 Verified)*: Verified exact rule triggers, line numbering across multi-hunk diffs, same-line and multi-line MOCK-004 empty catch detection, and case-insensitive prompt-injection inertness.
 - **Chunking & Ordering** *(Task 7 Verified)*: Verified diffs > 64 KiB split on file boundaries, single files > 64 KiB become individual chunks, and findings are deduplicated by `id` and sorted by `(path, line, ruleId)`.
 - **Caching & Persistent Idempotency** *(Task 9 & Task 10 Verified)*:
-  - 263 automated unit and integration tests passing cleanly.
   - Task 10 persistent idempotency implemented: exact raw request body replay with `Idempotency-Key` returns the exact same `jobId` without creating new jobs; changed raw request body with same key returns HTTP 409 `idempotency_conflict`.
   - Task 9 persistent result caching remains passing: resubmitting byte-identical `{diff, options}` returns HTTP 202 queued with a distinct new `jobId` and completes with `cacheHit: true`.
   - Process restart recovery preserves the idempotent `jobId` across restarts for `queued` and `running` jobs.
-- **SSE Stream Replay** *(Not yet verified)*
+- **SSE Stream Replay & Live Streaming** *(Task 11 Verified)*:
+  - 20 dedicated SSE automated tests passing in `tests/test_sse_streaming.py` (283 total suite tests passing).
+  - Verified `GET /v1/reviews/{jobId}/stream` requires Bearer auth, returns `text/event-stream`, streams events in exact sequence order (`status: queued`, `status: running`, `finding`, `status: done`, `done`), validates `Last-Event-ID` from raw scope headers with exact equality cursor matching, replays finished jobs identically, and handles true unbuffered ASGI incremental delivery, two-client simultaneous notifications, genuine ASGI disconnects, token identity cleanup, and App A -> App B -> App C lifespan restart recovery.
 - **Rate Limiting & Concurrency** *(Not yet verified)*
 
 ---

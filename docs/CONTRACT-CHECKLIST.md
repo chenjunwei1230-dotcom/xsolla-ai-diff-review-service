@@ -357,25 +357,25 @@ Legend: `[ ]` = Not Started · `[/]` = In Progress · `[x]` = Done
 
 ## 8. SSE Streaming & Replay
 
-- [ ] **GET /v1/reviews/{jobId}/stream returns `Content-Type: text/event-stream`**
+- [x] **GET /v1/reviews/{jobId}/stream returns `Content-Type: text/event-stream`**
   - Expected: Response header `Content-Type: text/event-stream`.
-  - Verify: Check response headers on stream request.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_sse_streaming.py`.
+  - Status: Done
 
-- [ ] **SSE event payloads match project decisions**
+- [x] **SSE event payloads match project decisions**
   - Expected: `status` data `{"status": "<status>"}`, `finding` data full `Finding` JSON, `done` data `{"total": <count>, "usage": {...}}`.
-  - Verify: Inspect emitted SSE events data field.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_sse_streaming.py`.
+  - Status: Done
 
-- [ ] **Live streaming replays past events and streams new events without duplicates**
+- [x] **Live streaming replays past events and streams new events without duplicates**
   - Expected: Connection during execution receives all events in sequence order without duplicate emission.
-  - Verify: Connect stream to running job; collect events; assert no duplicates.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_sse_streaming.py`.
+  - Status: Done
 
-- [ ] **Finished job stream replays all events identically and closes**
+- [x] **Finished job stream replays all events identically and closes**
   - Expected: Connecting to finished job replays all events in sequence order and closes stream.
-  - Verify: Connect to finished job stream; collect events; assert sequence matches original stream.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_sse_streaming.py`.
+  - Status: Done
 
 ---
 

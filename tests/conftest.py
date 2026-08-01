@@ -18,8 +18,10 @@ async def setup_test_db():
     await init_db()
     from app.services.background_tasks import BackgroundTaskManager
     from app.services.cache_coordinator import CacheCoordinator
+    from app.services.sse_service import SseEventCoordinator
     app.state.task_manager = BackgroundTaskManager()
     app.state.cache_coordinator = CacheCoordinator()
+    app.state.sse_coordinator = SseEventCoordinator()
 
 
 @pytest.fixture

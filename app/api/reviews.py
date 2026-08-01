@@ -109,8 +109,9 @@ async def submit_review(request: Request) -> JSONResponse:
     )
     from app.services.review_jobs import recover_and_schedule_idempotent_job
     from sqlalchemy import delete, select
-    from app.db.models import CacheEntry, IdempotencyRecord, ReviewJob
+    from app.db.models import CacheEntry, IdempotencyRecord, ReviewJob, SSEEvent
     from app.db.session import serialized_write
+    from app.services.sse_service import serialize_event_data
 
     header_bytes, header_err = extract_raw_idempotency_header(request.scope)
     if header_err == "duplicate":
@@ -140,7 +141,16 @@ async def submit_review(request: Request) -> JSONResponse:
     cache_key = compute_cache_key(diff_val, provider=provider, max_findings=max_findings)
 
     # 11. Schedule background worker or recover idempotent job
+    from app.services.sse_service import SseEventCoordinator
+    sse_coordinator: SseEventCoordinator = getattr(request.app.state, "sse_coordinator", None)
+    if sse_coordinator is None or sse_coordinator.is_shutdown:
+        sse_coordinator = SseEventCoordinator()
+        request.app.state.sse_coordinator = sse_coordinator
+
     if hit_type != "idempotency_replay":
+        if sse_coordinator:
+            await sse_coordinator.notify_job_event(job.job_id)
+
         try:
             if hit_type == "miss":
                 task_manager.submit_task(
@@ -149,12 +159,17 @@ async def submit_review(request: Request) -> JSONResponse:
                         j_id,
                         cache_coordinator=cache_coordinator,
                         cache_key=cache_key,
+                        sse_coordinator=sse_coordinator,
                     ),
                 )
             elif hit_type == "completed_hit":
                 task_manager.submit_task(
                     job.job_id,
-                    lambda j_id: run_cache_copy_job(j_id, source_job_id),
+                    lambda j_id: run_cache_copy_job(
+                        j_id,
+                        source_job_id,
+                        sse_coordinator=sse_coordinator,
+                    ),
                 )
             else:  # hit_type == "in_flight_hit"
                 task_manager.submit_task(
@@ -164,6 +179,7 @@ async def submit_review(request: Request) -> JSONResponse:
                         source_job_id=source_job_id,
                         cache_key=cache_key,
                         cache_coordinator=cache_coordinator,
+                        sse_coordinator=sse_coordinator,
                     ),
                 )
         except Exception:
@@ -191,10 +207,17 @@ async def submit_review(request: Request) -> JSONResponse:
                         )
                     res_j = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job.job_id))
                     j_fail = res_j.scalar_one_or_none()
-                    if j_fail:
+                    if j_fail and j_fail.status not in ("done", "failed"):
                         j_fail.status = "failed"
                         j_fail.failure_error_code = "internal"
                         j_fail.failure_message = "Task scheduling failed"
+                        session.add(SSEEvent(
+                            job_id=job.job_id,
+                            event_type="status",
+                            data=serialize_event_data({"status": "failed"}),
+                        ))
+                if sse_coordinator:
+                    await sse_coordinator.notify_job_event(job.job_id)
             except Exception:
                 pass
             raise InternalError("Failed to schedule background review task")
@@ -206,6 +229,7 @@ async def submit_review(request: Request) -> JSONResponse:
                 task_manager=task_manager,
                 cache_coordinator=cache_coordinator,
                 cache_key=cache_key,
+                sse_coordinator=sse_coordinator,
             )
 
 

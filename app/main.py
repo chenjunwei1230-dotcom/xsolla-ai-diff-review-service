@@ -5,6 +5,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.auth import AuthenticationMiddleware
 from app.api.reviews import router as reviews_router
+from app.api.streams import router as streams_router
 from app.config import settings
 from app.db.session import close_db, init_db
 from app.errors import (
@@ -16,6 +17,7 @@ from app.errors import (
 )
 from app.services.background_tasks import BackgroundTaskManager
 from app.services.cache_coordinator import CacheCoordinator
+from app.services.sse_service import SseEventCoordinator
 
 
 @asynccontextmanager
@@ -27,39 +29,42 @@ async def lifespan(app_instance: FastAPI):
     await init_db()
     task_manager = BackgroundTaskManager(grace_period=5.0)
     cache_coordinator = CacheCoordinator()
+    sse_coordinator = SseEventCoordinator()
     app_instance.state.task_manager = task_manager
     app_instance.state.cache_coordinator = cache_coordinator
+    app_instance.state.sse_coordinator = sse_coordinator
 
     try:
         yield
     finally:
-        # Shutdown background task manager first before disposing DB connections
+        # Shutdown coordinators & background task manager before disposing DB connections
+        await sse_coordinator.clear()
         cache_coordinator.clear()
         await task_manager.shutdown()
         await close_db()
 
 
-app = FastAPI(
-    title="AI Diff Review Service",
-    version=settings.version,
-    lifespan=lifespan,
-    docs_url=None,
-    redoc_url=None,
-    openapi_url=None,
-)
+def create_app() -> FastAPI:
+    application = FastAPI(
+        title="AI Diff Review Service",
+        version=settings.version,
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    application.add_middleware(AuthenticationMiddleware)
+    application.add_exception_handler(AppError, app_error_handler)
+    application.add_exception_handler(RequestValidationError, validation_exception_handler)
+    application.add_exception_handler(StarletteHTTPException, http_exception_handler)
+    application.add_exception_handler(HTTPException, http_exception_handler)
+    application.add_exception_handler(Exception, unhandled_exception_handler)
+    application.include_router(reviews_router)
+    application.include_router(streams_router)
+    return application
 
-# Register Pure ASGI Authentication Middleware for /v1/* routes
-app.add_middleware(AuthenticationMiddleware)
 
-# Register Exception Handlers
-app.add_exception_handler(AppError, app_error_handler)
-app.add_exception_handler(RequestValidationError, validation_exception_handler)
-app.add_exception_handler(StarletteHTTPException, http_exception_handler)
-app.add_exception_handler(HTTPException, http_exception_handler)
-app.add_exception_handler(Exception, unhandled_exception_handler)
-
-# Register Routers
-app.include_router(reviews_router)
+app = create_app()
 
 
 @app.get("/health", status_code=status.HTTP_200_OK)

@@ -5,8 +5,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.db.models import CacheEntry, ReviewJob
+from app.db.models import CacheEntry, ReviewJob, SSEEvent
 from app.db.session import AsyncSessionLocal, serialized_write
+from app.services.sse_service import serialize_event_data
 
 CACHE_KEY_VERSION: str = "v1"
 
@@ -108,6 +109,11 @@ async def get_or_create_cache_ownership_tx(
                         diff_text=diff_text,
                     )
                     session.add(new_job)
+                    session.add(SSEEvent(
+                        job_id=new_job_id,
+                        event_type="status",
+                        data=serialize_event_data({"status": "queued"}),
+                    ))
                     await session.flush()
                     return new_job, "completed_hit", source_job.job_id
                 else:
@@ -132,6 +138,11 @@ async def get_or_create_cache_ownership_tx(
                         diff_text=diff_text,
                     )
                     session.add(new_job)
+                    session.add(SSEEvent(
+                        job_id=new_job_id,
+                        event_type="status",
+                        data=serialize_event_data({"status": "queued"}),
+                    ))
                     await session.flush()
                     return new_job, "in_flight_hit", source_job.job_id
                 else:
@@ -158,6 +169,11 @@ async def get_or_create_cache_ownership_tx(
         diff_text=diff_text,
     )
     session.add(owner_job)
+    session.add(SSEEvent(
+        job_id=owner_job_id,
+        event_type="status",
+        data=serialize_event_data({"status": "queued"}),
+    ))
     await session.flush()
 
     if entry:
