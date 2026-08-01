@@ -86,134 +86,134 @@ Legend: `[ ]` = Not Started · `[/]` = In Progress · `[x]` = Done
 
 ## 2. Authentication
 
-- [ ] **All `/v1/*` routes require `Authorization: Bearer <token>`**
+- [x] **All `/v1/*` routes require `Authorization: Bearer <token>`**
   - Expected: Every route under `/v1/` (`POST /v1/reviews`, `GET /v1/reviews/{jobId}`, `GET /v1/reviews/{jobId}/stream`) checks bearer token.
-  - Verify: Issue unauthenticated request to each `/v1/` route; assert `401`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_api.py`.
+  - Status: Done
 
-- [ ] **Missing Authorization header on `/v1/*` → 401 with error envelope**
+- [x] **Missing Authorization header on `/v1/*` → 401 with error envelope**
   - Expected: Missing header returns `401` with `code: "unauthorized"`.
-  - Verify: Request without header; assert `401` + `body.error.code === "unauthorized"`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_api.py`.
+  - Status: Done
 
-- [ ] **Wrong token value on `/v1/*` → 401 with error envelope**
+- [x] **Wrong token value on `/v1/*` → 401 with error envelope**
   - Expected: Incorrect token returns `401` with `code: "unauthorized"`.
-  - Verify: `Authorization: Bearer wrongtoken` → `401` + `code: "unauthorized"`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_api.py`.
+  - Status: Done
 
-- [ ] **GET /v1/reviews/{jobId}/stream requires authentication**
+- [x] **GET /v1/reviews/{jobId}/stream requires authentication**
   - Expected: Unauthenticated GET to stream endpoint returns `401` with `code: "unauthorized"`.
-  - Verify: Issue request without bearer token to `/v1/reviews/{jobId}/stream`; assert `401`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_api.py`.
+  - Status: Done
 
-- [ ] **`/health` and `/spec` do not require authentication**
+- [x] **`/health` and `/spec` do not require authentication**
   - Expected: Both endpoints return `200` without bearer token.
-  - Verify: Unauthenticated GET to both → `200`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_api.py`.
+  - Status: Done
 
 ---
 
 ## 3. POST /v1/reviews Contract & Validation
 
-- [ ] **Accepts `diff` (required) and `options` object**
+- [x] **Accepts `diff` (required) and `options` object**
   - Expected: Valid payload returns `202 queued` with `jobId`.
-  - Verify: Submit valid body; assert `202`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_api.py`.
+  - Status: Done
 
-- [ ] **`provider` defaults to `"mock"` when omitted**
+- [x] **`provider` defaults to `"mock"` when omitted**
   - Expected: Omitting `options.provider` executes `"mock"` provider analysis.
-  - Verify: Submit body with `options` lacking `provider`; assert mock findings.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_api.py`.
+  - Status: Done
 
-- [ ] **`maxFindings` defaults to `100` when omitted**
+- [x] **`maxFindings` defaults to `100` when omitted**
   - Expected: Omitting `options.maxFindings` truncates findings at 100 items.
-  - Verify: Submit diff with >100 findings; assert exactly 100 returned.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_api.py`.
+  - Status: Done
 
-- [ ] **`maxFindings` equal to 0 is allowed**
+- [x] **`maxFindings` equal to 0 is allowed**
   - Expected: `options.maxFindings: 0` returns `202 queued` and produces empty findings list.
-  - Verify: Submit body with `maxFindings: 0`; await job completion; assert `findings.length === 0`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_api.py` and `tests/test_review_lifecycle.py`.
+  - Status: Done
 
-- [ ] **Unsupported provider value → 400 with `invalid_json`**
-  - Expected: `options.provider` not `"mock"` or `"llm"` → HTTP `400` with `code: "invalid_json"`. (*Project Interpretation*)
-  - Verify: Submit `"provider": "invalid"`; assert `400` + `code: "invalid_json"`.
-  - Status: Not Started
+- [x] **Unsupported provider value → 422 with `invalid_diff`**
+  - Expected: `options.provider` not `"mock"` or `"llm"` → HTTP `422` with `code: "invalid_diff"`.
+  - Verify: Verified in `tests/test_review_api.py`.
+  - Status: Done
 
-- [ ] **Invalid `maxFindings` value → 400 with `invalid_json`**
-  - Expected: `options.maxFindings` negative or non-integer → HTTP `400` with `code: "invalid_json"`. (*Project Interpretation*)
-  - Verify: Submit `"maxFindings": -5` or `"maxFindings": "abc"`; assert `400` + `code: "invalid_json"`.
-  - Status: Not Started
+- [x] **Invalid `maxFindings` value → 422 with `invalid_diff`**
+  - Expected: `options.maxFindings` negative or non-integer → HTTP `422` with `code: "invalid_diff"`.
+  - Verify: Verified in `tests/test_review_api.py`.
+  - Status: Done
 
-- [ ] **Payload over 1 MiB → 413 payload_too_large**
+- [x] **Payload over 1 MiB → 413 payload_too_large**
   - Expected: Body > 1,048,576 bytes → HTTP `413` with `code: "payload_too_large"`.
-  - Verify: Send 1,048,577-byte body; assert `413` + correct error code.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_api.py`.
+  - Status: Done
 
-- [ ] **Invalid / malformed JSON → 400 invalid_json**
+- [x] **Invalid / malformed JSON → 400 invalid_json**
   - Expected: Malformed JSON body → HTTP `400` with `code: "invalid_json"`.
-  - Verify: Send malformed JSON string; assert `400` + `code: "invalid_json"`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_api.py`.
+  - Status: Done
 
-- [ ] **`diff` missing → 422 invalid_diff**
+- [x] **`diff` missing → 422 invalid_diff**
   - Expected: Body `{}` → HTTP `422` with `code: "invalid_diff"`.
-  - Verify: Send `{}`; assert `422` + `code: "invalid_diff"`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_api.py`.
+  - Status: Done
 
-- [ ] **`diff` empty string → 422 invalid_diff**
+- [x] **`diff` empty string → 422 invalid_diff**
   - Expected: Body `{"diff": ""}` → HTTP `422` with `code: "invalid_diff"`.
-  - Verify: Send `{"diff": ""}`; assert `422` + `code: "invalid_diff"`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_api.py`.
+  - Status: Done
 
-- [/] **`diff` not parseable as unified diff → 422 invalid_diff**
+- [x] **`diff` not parseable as unified diff → 422 invalid_diff**
   - Expected: Non-diff string → HTTP `422` with `code: "invalid_diff"`.
-  - Verify: Send `{"diff": "invalid text"}`; assert `422` + `code: "invalid_diff"`.
-  - Status: In Progress (Parser engine & strict validation completed in Task 3; API integration in Task 8)
+  - Verify: Verified in `tests/test_review_api.py`.
+  - Status: Done
 
-
-- [ ] **Unknown body fields are ignored**
+- [x] **Unknown body fields are ignored**
   - Expected: Extra fields do not cause error.
-  - Verify: Submit payload with unknown field; assert `202`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_api.py`.
+  - Status: Done
 
 ---
 
 ## 4. Job Lifecycle & Usage Reporting
 
-- [ ] **GET /v1/reviews/{jobId} returns 200 for known jobs**
+- [x] **GET /v1/reviews/{jobId} returns 200 for known jobs**
   - Expected: Returns job object with HTTP `200`.
-  - Verify: POST job; GET returned `jobId`; assert `200`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_lifecycle.py`.
+  - Status: Done
 
-- [ ] **`status` transitions through `queued` → `running` → `done`**
+- [x] **`status` transitions through `queued` → `running` → `done`**
   - Expected: Job status transitions from `queued` to `running` to `done`.
-  - Verify: Poll immediately after POST, during execution, and after completion.
-  - Status: Not Started
+  - Verify: Verified via two-gate test in `tests/test_review_lifecycle.py`.
+  - Status: Done
 
-- [ ] **`status` can transition to `failed`**
+- [x] **`status` can transition to `failed`**
   - Expected: Failure path sets `status: "failed"` with error details.
-  - Verify: Trigger provider error; assert `status: "failed"`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_lifecycle.py`.
+  - Status: Done
 
-- [ ] **Initial job completion reports `usage.cacheHit: false`**
+- [x] **Initial job completion reports `usage.cacheHit: false`**
   - Expected: Fresh job execution reports `usage.cacheHit === false`.
-  - Verify: Submit new diff; await completion; assert `usage.cacheHit === false`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_lifecycle.py`.
+  - Status: Done
 
-- [ ] **`usage.inputBytes` reflects diff byte length**
+- [x] **`usage.inputBytes` reflects diff byte length**
   - Expected: `inputBytes` equals byte length of diff string.
-  - Verify: Assert `usage.inputBytes` matches raw diff byte size.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_lifecycle.py`.
+  - Status: Done
 
-- [ ] **Jobs with diffs ≤ 64 KiB reach `done` within 30 seconds**
+- [x] **Jobs with diffs ≤ 64 KiB reach `done` within 30 seconds**
   - Expected: Small jobs complete in < 30 s.
-  - Verify: Submit small diff; measure elapsed time to `done`; assert < 30s.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_lifecycle.py`.
+  - Status: Done
 
-- [ ] **Unknown `jobId` → 404 not_found**
+- [x] **Unknown `jobId` → 404 not_found**
   - Expected: Non-existent `jobId` returns `404` with `code: "not_found"`.
-  - Verify: GET `/v1/reviews/non-existent-id`; assert `404` + `code: "not_found"`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_review_api.py`.
+  - Status: Done
+
 
 ---
 

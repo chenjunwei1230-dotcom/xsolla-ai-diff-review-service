@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     database_url: str = "sqlite+aiosqlite:///./data/app.db"
     sqlite_busy_timeout: int = 5000
 
+    # Authentication bearer token
+    api_bearer_token: str = ""
 
     # Monotonic clock anchor for uptime calculation
     startup_time: float = Field(default_factory=time.monotonic)

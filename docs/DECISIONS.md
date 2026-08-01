@@ -226,3 +226,40 @@ Diffs over 64 KiB (65,536 bytes) must be split into chunks of at most 64 KiB str
 - **Oversized Single-File Isolation**: Single files with UTF-8 size > 65,536 bytes are emitted as isolated single-file chunks (`oversized_single_file = True`).
 - **Global Finalization**: `analyze_diff_in_chunks` scans all chunks with the provider, combines raw findings, and applies `finalize_findings` once at the end, guaranteeing finding identity across chunking boundaries.
 - **Validation Policy**: `chunk_parsed_diff` returns `[]` for empty diffs, requires `chunk_bytes` to be a positive non-boolean integer, raising `TypeError` for `bool`/non-int and `ValueError` for `<= 0`.
+
+---
+
+## ADR-014 — Authenticated Core Review API, Pre-Routing ASGI Authentication, and Async Job Lifecyle
+
+**Status**: approved
+
+**Context**:
+Task 8 introduces bearer authentication for `/v1/*` routes, request payload size and JSON validation for `POST /v1/reviews`, persistent async job lifecycle management, and status polling for `GET /v1/reviews/{jobId}`.
+
+**Decision**:
+- **Pre-Routing ASGI Authentication**: Implemented as pure `AuthenticationMiddleware` wrapping the application. Intercepts any request where `path == "/v1"` or `path.startswith("/v1/")`. Evaluates `Authorization: Bearer <token>` using `secrets.compare_digest`. Unauthenticated requests immediately return HTTP 401 directly from the middleware without reaching route matching (ensuring 401 takes precedence over 404 for unknown `/v1/*` paths).
+- **Public Endpoints**: `/health` and `/spec` are outside the `/v1` prefix and remain public.
+- **Fail-Fast Startup**: Process fails fast during startup if `settings.api_bearer_token` is missing or empty.
+- **Raw Request Body & Validation**: Handled using `request.body()`. Bodies > 1,048,576 bytes return HTTP `413 payload_too_large`. Malformed JSON returns HTTP `400 invalid_json`. Non-object root, missing/empty/unparseable diff, invalid provider, or invalid maxFindings return HTTP `422 invalid_diff`.
+- **405 Method Not Allowed Policy**: Authenticated unsupported methods on existing routes return HTTP 405 with error code `"not_found"` (`{"error": {"code": "not_found", "message": "Method not allowed"}}`) to conform to published taxonomy limits.
+- **Background Task Ownership**: Managed via `BackgroundTaskManager` owned by FastAPI lifespan. Tasks are stored in a strong-reference set. Lifespan shutdown awaits active tasks for a 5s grace period, cancels remaining tasks, awaits cancelled tasks with `asyncio.gather(*pending, return_exceptions=True)`, and disposes the database engine only after task cleanup completes.
+- **Worker Exceptions & Cancellation**: Workers catch ordinary processing exceptions and transition job to `status="failed"` with code `"internal"`. `asyncio.CancelledError` during shutdown is re-raised without misreporting as internal failure.
+- **Scheduling Failure Policy**: If background scheduling fails after queued job commit, job status is updated to `"failed"` and POST handler returns HTTP `500 internal`.
+- **Two-Gate Deterministic Testing**: Supports optional test gates (`before_running_gate`, `before_analysis_gate`) to verify `queued` -> `running` -> `done` status transitions deterministically without arbitrary sleeps.
+
+---
+
+## ADR-015 — Task 8 Security & Validation Hardening, Strict Grammar, and Idempotent Schema Migration
+
+**Status**: approved
+
+**Context**:
+Audit of Task 8 revealed security risks (hardcoded production bearer token default), edge-case validation gaps (`options=null` returning HTTP 202, Python stdlib `json.loads` accepting `NaN`/`Infinity` constants, double-space Authorization header bypass), non-conforming 404 error message format, and runtime table schema mismatch on legacy pre-Task-8 databases.
+
+**Decision**:
+- **No Production Default Bearer Token**: `Settings.api_bearer_token` default changed to empty string (`""`). Application startup (`main.py` lifespan) fails fast if token is missing, empty, or whitespace-only. Test environments supply `API_BEARER_TOKEN` via `os.environ` in `conftest.py`.
+- **Strict Authorization Header Grammar**: Removed `.strip()` from token extraction. Enforced `auth_header.split(" ")` expecting exactly 2 parts where `parts[0].lower() == "bearer"`, `parts[1] != ""`, and `parts[1]` contains no whitespace characters. Double spaces, tabs, leading/trailing whitespace, or extra credential segments return HTTP 401 `"Missing or malformed Authorization header"`.
+- **Strict `options=null` Rejection**: Explicit key-presence check (`if "options" not in data`) differentiates omitted options/empty options `{}` (uses defaults) from `options: null` or non-dict types (raises `InvalidDiffError` returning HTTP 422 `invalid_diff`).
+- **Strict Non-Standard JSON Constant Rejection**: Passed `parse_constant=_reject_json_constant` callback to `json.loads` to raise `NonStandardJsonConstantError` on `NaN`, `Infinity`, or `-Infinity`. Catches non-standard JSON constants as HTTP 400 `invalid_json` ("Malformed JSON payload").
+- **Exact Unmatched-Route 404 Envelope**: Standardized HTTP 404 handler in `app/errors.py` to return exact message `"Endpoint not found"` (`{"error": {"code": "not_found", "message": "Endpoint not found"}}`). Job-specific 404s (e.g. unknown job ID) maintain `"Job not found"`. HTTP 405 maintains `"Method not allowed"`.
+- **Idempotent SQLite `diff_text` Migration**: Added `_migrate_sqlite_schema` helper inside `init_db()` in `app/db/session.py`. Inspects SQLite PRAGMA table_info using `ReviewJob.__tablename__` (`jobs`). If `diff_text` column is missing, executes `ALTER TABLE jobs ADD COLUMN diff_text TEXT NOT NULL DEFAULT ''`. Migration is SQLite-specific, preserves existing rows, and runs idempotently without duplicate column errors.

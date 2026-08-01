@@ -386,3 +386,108 @@ async def test_engine_and_sessions_shutdown_cleanly(tmp_path):
     await close_db(temp_engine)
     # Engine is disposed
     assert temp_engine.sync_engine.pool.status() is not None
+
+
+@pytest.mark.asyncio
+async def test_legacy_sqlite_diff_text_migration(tmp_path):
+    """
+    Test 17: Idempotent legacy SQLite schema migration adds diff_text column
+    to pre-Task-8 jobs table, preserves old data, stores new CRLF/Unicode diffs,
+    and runs idempotently without error.
+    """
+    app_db_existed_before = os.path.exists("./data/app.db")
+    legacy_db_file = tmp_path / "legacy_app.db"
+    legacy_url = f"sqlite+aiosqlite:///{legacy_db_file}"
+    legacy_engine, legacy_maker = create_engine_and_session(legacy_url)
+
+    # 1. Create pre-Task-8 jobs table without diff_text column
+    async with legacy_engine.begin() as conn:
+        await conn.execute(
+            text(
+                """
+                CREATE TABLE jobs (
+                    job_id VARCHAR(36) NOT NULL PRIMARY KEY,
+                    status VARCHAR(20) NOT NULL DEFAULT 'queued',
+                    provider VARCHAR(20) NOT NULL DEFAULT 'mock',
+                    max_findings INTEGER NOT NULL DEFAULT 100,
+                    input_bytes INTEGER,
+                    chunk_count INTEGER,
+                    cache_hit BOOLEAN NOT NULL DEFAULT 0,
+                    failure_error_code VARCHAR(50),
+                    failure_message TEXT,
+                    created_at DATETIME NOT NULL,
+                    updated_at DATETIME NOT NULL
+                );
+                """
+            )
+        )
+        # Insert one legacy job row
+        await conn.execute(
+            text(
+                """
+                INSERT INTO jobs (job_id, status, provider, max_findings, cache_hit, created_at, updated_at)
+                VALUES ('legacy-job-1', 'done', 'mock', 100, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+                """
+            )
+        )
+
+    # Verify diff_text is NOT present before init_db
+    async with legacy_engine.connect() as conn:
+        res = await conn.exec_driver_sql("PRAGMA table_info('jobs')")
+        cols_before = [r[1] for r in res.fetchall()]
+        assert "diff_text" not in cols_before
+
+    # 2. Run init_db() on legacy engine
+    await init_db(legacy_engine)
+
+    # 3. Verify diff_text column exists afterward and legacy row has diff_text=""
+    async with legacy_maker() as session:
+        res = await session.execute(text("PRAGMA table_info('jobs')"))
+        cols_after = [r[1] for r in res.fetchall()]
+        assert "diff_text" in cols_after
+
+        res_job = await session.execute(select(ReviewJob).where(ReviewJob.job_id == "legacy-job-1"))
+        legacy_job = res_job.scalar_one()
+        assert legacy_job.job_id == "legacy-job-1"
+        assert legacy_job.diff_text == ""
+
+    # 4. Insert new ReviewJob with CRLF + Unicode diff_text
+    unicode_diff = "--- a/src/app.ts\r\n+++ b/src/app.ts\r\n@@ -1,1 +1,2 @@\r\n const x = 1;\r\n+const 🚀 = eval(\"1\");\r\n"
+    new_job_id = f"new-job-{uuid.uuid4().hex[:8]}"
+
+    async with legacy_maker() as session:
+        new_job = ReviewJob(
+            job_id=new_job_id,
+            status="queued",
+            provider="mock",
+            max_findings=100,
+            diff_text=unicode_diff,
+        )
+        session.add(new_job)
+        await session.commit()
+
+    # Read back exact value
+    async with legacy_maker() as session:
+        res_new = await session.execute(select(ReviewJob).where(ReviewJob.job_id == new_job_id))
+        read_job = res_new.scalar_one()
+        assert read_job.diff_text == unicode_diff
+
+    # 5. Run init_db() a second time (idempotency test)
+    await init_db(legacy_engine)
+
+    # 6. Confirm PRAGMAs (WAL, foreign_keys, busy_timeout)
+    async with legacy_engine.connect() as conn:
+        res_wal = await conn.exec_driver_sql("PRAGMA journal_mode;")
+        assert res_wal.scalar().lower() == "wal"
+
+        res_fk = await conn.exec_driver_sql("PRAGMA foreign_keys;")
+        assert res_fk.scalar() in (1, "1", True)
+
+        res_timeout = await conn.exec_driver_sql("PRAGMA busy_timeout;")
+        assert int(res_timeout.scalar()) >= 5000
+
+    await close_db(legacy_engine)
+
+    # 7. Confirm init_db(legacy_engine) did not create ./data/app.db
+    if not app_db_existed_before:
+        assert not os.path.exists("./data/app.db")

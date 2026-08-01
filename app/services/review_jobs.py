@@ -1,0 +1,237 @@
+import asyncio
+import logging
+import uuid
+from typing import Any, Optional
+from sqlalchemy import delete, select
+from sqlalchemy.orm import selectinload
+
+from app.config import settings
+from app.db.models import FindingRecord, ReviewJob
+from app.db.session import AsyncSessionLocal, serialized_write
+from app.errors import InvalidDiffError as AppInvalidDiffError
+from app.providers.mock import MockProvider
+from app.services.background_tasks import BackgroundTaskManager
+from app.services.chunk_analysis import analyze_diff_in_chunks
+from app.services.diff_parser import InvalidDiffError as ParserInvalidDiffError, parse_unified_diff
+
+logger = logging.getLogger(__name__)
+
+
+async def create_queued_job(diff_text: str, provider: str, max_findings: int) -> ReviewJob:
+    """
+    Synchronously validates diff parseability and commits a queued ReviewJob record to SQLite.
+    Raises InvalidDiffError if the diff is invalid before any database row is created.
+    """
+    # Synchronous pre-commit parse check
+    try:
+        parse_unified_diff(diff_text)
+    except ParserInvalidDiffError as exc:
+        raise AppInvalidDiffError(str(exc))
+
+    job_id = str(uuid.uuid4())
+    job = ReviewJob(
+        job_id=job_id,
+        status="queued",
+        provider=provider,
+        max_findings=max_findings,
+        diff_text=diff_text,
+    )
+
+    async with serialized_write() as session:
+        session.add(job)
+
+    return job
+
+
+async def run_review_job(
+    job_id: str,
+    before_running_gate: Optional[asyncio.Event] = None,
+    before_analysis_gate: Optional[asyncio.Event] = None,
+) -> None:
+    """
+    Background worker that transitions job through queued -> running -> done or failed.
+    Supports optional test-controlled gates before_running_gate and before_analysis_gate.
+    """
+    try:
+        # Gate 1: Pause before transitioning to running if test gate is provided
+        if before_running_gate is not None:
+            await before_running_gate.wait()
+
+        # Update status to running
+        async with serialized_write() as session:
+            result = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job_id))
+            job = result.scalar_one_or_none()
+            if not job:
+                return
+            job.status = "running"
+
+        # Gate 2: Pause before CPU analysis if test gate is provided
+        if before_analysis_gate is not None:
+            await before_analysis_gate.wait()
+
+        # Fetch job parameters for analysis
+        async with AsyncSessionLocal() as session:
+            result = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job_id))
+            job = result.scalar_one_or_none()
+            if not job:
+                return
+            diff_text = job.diff_text
+            provider_type = job.provider
+            max_findings = job.max_findings
+
+        if provider_type == "llm":
+            # Temporary Task 8 behavior for llm provider: fail gracefully
+            async with serialized_write() as session:
+                result = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job_id))
+                job = result.scalar_one_or_none()
+                if job:
+                    job.status = "failed"
+                    job.failure_error_code = "internal"
+                    job.failure_message = "LLM provider is not configured"
+            return
+
+        # CPU analysis phase (UNLOCKED - no db_write_lock held)
+        parsed_diff = parse_unified_diff(diff_text)
+        chunk_res = analyze_diff_in_chunks(
+            parsed_diff=parsed_diff,
+            provider=MockProvider(),
+            max_findings=max_findings,
+            chunk_bytes=settings.chunk_bytes,
+        )
+        input_bytes = len(diff_text.encode("utf-8"))
+
+        # Atomic completion persistence (LOCKED)
+        async with serialized_write() as session:
+            result = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job_id))
+            job = result.scalar_one_or_none()
+            if not job:
+                return
+
+            # Clear stale findings if any exist
+            await session.execute(delete(FindingRecord).where(FindingRecord.job_id == job_id))
+
+            # Add finalized findings with explicit ordering_index
+            for idx, f in enumerate(chunk_res.findings):
+                finding_rec = FindingRecord(
+                    finding_id=f.id,
+                    job_id=job_id,
+                    rule_id=f.ruleId,
+                    path=f.path,
+                    line=f.line,
+                    severity=f.severity,
+                    category=f.category,
+                    title=f.title,
+                    evidence=f.evidence,
+                    ordering_index=idx,
+                )
+                session.add(finding_rec)
+
+            job.status = "done"
+            job.input_bytes = input_bytes
+            job.chunk_count = chunk_res.chunks_count
+            job.cache_hit = False
+
+    except asyncio.CancelledError:
+        # Intentional application shutdown cancellation: re-raise cleanly
+        logger.info(f"Review job {job_id} cancelled during application shutdown.")
+        raise
+    except Exception as exc:
+        logger.exception(f"Unhandled exception during processing of job {job_id}: {exc}")
+        try:
+            async with serialized_write() as session:
+                result = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job_id))
+                job = result.scalar_one_or_none()
+                if job:
+                    job.status = "failed"
+                    job.failure_error_code = "internal"
+                    job.failure_message = "Job processing failed due to internal error"
+        except Exception:
+            logger.exception(f"Failed to record failure status for job {job_id}")
+
+
+async def submit_job_to_manager(
+    task_manager: BackgroundTaskManager,
+    job_id: str,
+    before_running_gate: Optional[asyncio.Event] = None,
+    before_analysis_gate: Optional[asyncio.Event] = None,
+) -> None:
+    """
+    Submits a queued job to the BackgroundTaskManager.
+    If task scheduling fails, updates job to failed and re-raises error.
+    """
+    try:
+        task_manager.submit_task(
+            job_id,
+            lambda j_id: run_review_job(
+                j_id,
+                before_running_gate=before_running_gate,
+                before_analysis_gate=before_analysis_gate,
+            ),
+        )
+    except Exception as exc:
+        logger.exception(f"Scheduling failed for job {job_id}: {exc}")
+        async with serialized_write() as session:
+            result = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job_id))
+            job = result.scalar_one_or_none()
+            if job:
+                job.status = "failed"
+                job.failure_error_code = "internal"
+                job.failure_message = "Task scheduling failed"
+        raise
+
+
+async def get_job_by_id(job_id: str) -> Optional[dict[str, Any]]:
+    """
+    Fetches job details by job_id and formats the response dictionary per contract rules.
+    Returns None if job_id does not exist.
+    """
+    async with AsyncSessionLocal() as session:
+        result = await session.execute(
+            select(ReviewJob)
+            .options(selectinload(ReviewJob.findings))
+            .where(ReviewJob.job_id == job_id)
+        )
+        job = result.scalar_one_or_none()
+        if not job:
+            return None
+
+        if job.status in ("queued", "running"):
+            return {
+                "jobId": job.job_id,
+                "status": job.status,
+            }
+
+        if job.status == "done":
+            sorted_findings = sorted(job.findings, key=lambda f: f.ordering_index)
+            return {
+                "jobId": job.job_id,
+                "status": "done",
+                "findings": [
+                    {
+                        "id": f.finding_id,
+                        "ruleId": f.rule_id,
+                        "path": f.path,
+                        "line": f.line,
+                        "severity": f.severity,
+                        "category": f.category,
+                        "title": f.title,
+                        "evidence": f.evidence,
+                    }
+                    for f in sorted_findings
+                ],
+                "usage": {
+                    "inputBytes": job.input_bytes,
+                    "chunks": job.chunk_count,
+                    "cacheHit": job.cache_hit,
+                },
+            }
+
+        # job.status == "failed"
+        return {
+            "jobId": job.job_id,
+            "status": "failed",
+            "error": {
+                "code": job.failure_error_code or "internal",
+                "message": job.failure_message or "Job processing failed",
+            },
+        }

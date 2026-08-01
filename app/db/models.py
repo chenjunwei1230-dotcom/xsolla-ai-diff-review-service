@@ -24,11 +24,13 @@ class ReviewJob(Base):
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="queued", index=True)
     provider: Mapped[str] = mapped_column(String(20), nullable=False, default="mock")
     max_findings: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
+    diff_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
     input_bytes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     chunk_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     cache_hit: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     failure_error_code: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     failure_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
 

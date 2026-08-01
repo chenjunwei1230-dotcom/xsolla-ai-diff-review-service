@@ -82,10 +82,25 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 
 async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    if exc.status_code == 405:
+        return create_error_response(
+            status_code=405,
+            code="not_found",
+            message="Method not allowed"
+        )
+    if exc.status_code == 404:
+        return create_error_response(
+            status_code=404,
+            code="not_found",
+            message="Endpoint not found"
+        )
+
+
     code_mapping = {
         400: "invalid_json",
         401: "unauthorized",
         404: "not_found",
+        405: "not_found",
         409: "idempotency_conflict",
         413: "payload_too_large",
         422: "invalid_diff",
@@ -99,6 +114,7 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException) 
         code=code,
         message=message
     )
+
 
 
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:

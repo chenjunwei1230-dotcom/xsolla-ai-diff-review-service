@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from app.config import settings
 from app.db.base import Base
+from app.db.models import ReviewJob
 
 
 def ensure_db_dir(database_url: str) -> None:
@@ -66,6 +67,17 @@ async def serialized_write(session_factory: async_sessionmaker[AsyncSession] = A
                 yield session
 
 
+def _migrate_sqlite_schema(sync_conn) -> None:
+    table_name = ReviewJob.__tablename__
+    res = sync_conn.exec_driver_sql(f"PRAGMA table_info('{table_name}')").fetchall()
+    if res:
+        column_names = [row[1] for row in res]
+        if "diff_text" not in column_names:
+            sync_conn.exec_driver_sql(
+                f"ALTER TABLE {table_name} ADD COLUMN diff_text TEXT NOT NULL DEFAULT ''"
+            )
+
+
 async def init_db(target_engine: AsyncEngine = engine) -> None:
     """Initialize database tables. Ensures directories exist for file-backed SQLite databases."""
     db_url_str = str(target_engine.url)
@@ -78,6 +90,8 @@ async def init_db(target_engine: AsyncEngine = engine) -> None:
 
     async with target_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if conn.dialect.name == "sqlite":
+            await conn.run_sync(_migrate_sqlite_schema)
 
 
 async def close_db(target_engine: AsyncEngine = engine) -> None:

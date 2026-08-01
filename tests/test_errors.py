@@ -27,7 +27,7 @@ def test_unknown_route_returns_error_envelope(client: TestClient):
     assert data == {
         "error": {
             "code": "not_found",
-            "message": "Not Found"
+            "message": "Endpoint not found"
         }
     }
 
