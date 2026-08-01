@@ -410,12 +410,12 @@ Legend: `[ ]` = Not Started · `[/]` = In Progress · `[x]` = Done
 
 ## 10. LLM Provider & Graceful Failure
 
-- [ ] **Submitting `options.provider = "llm"` uses `LLMProvider`**
+- [x] **Submitting `options.provider = "llm"` uses `LLMProvider`**
   - Expected: `llm` provider choice routes analysis to `LLMProvider`.
   - Verify: Submit job with `provider: "llm"`; assert execution via LLM provider.
-  - Status: Not Started
+  - Status: Done
 
-- [ ] **Unreachable LLM model transitions job to `failed` without server crash**
+- [x] **Unreachable LLM model transitions job to `failed` without server crash**
   - Expected: Model failure updates job `status: "failed"` with clear error message; server process remains healthy.
   - Verify: Point LLM config to invalid host; submit `llm` job; await completion; assert `status: "failed"` and server operational.
-  - Status: Not Started
+  - Status: Done

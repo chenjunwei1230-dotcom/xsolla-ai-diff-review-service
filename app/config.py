@@ -27,6 +27,12 @@ class Settings(BaseSettings):
     # Authentication bearer token
     api_bearer_token: str = ""
 
+    # LLM Provider configuration
+    llm_api_key: str = ""
+    llm_model: str = ""
+    llm_base_url: str = "https://api.openai.com/v1"
+    llm_timeout_seconds: float = 30.0
+
     # Monotonic clock anchor for uptime calculation
     startup_time: float = Field(default_factory=time.monotonic)
 

@@ -10,6 +10,8 @@ from app.db.models import FindingRecord, ReviewJob, SSEEvent
 from app.db import session as db_session
 from app.db.session import serialized_write
 from app.errors import InvalidDiffError as AppInvalidDiffError
+from app.providers import get_provider
+from app.providers.llm import LLMProviderError
 from app.providers.mock import MockProvider
 from app.services.background_tasks import BackgroundTaskManager
 from app.services.chunk_analysis import analyze_diff_in_chunks
@@ -106,34 +108,25 @@ async def run_review_job(
             provider_type = job.provider
             max_findings = job.max_findings
 
-        if provider_type == "llm":
-            # Temporary Task 8 behavior for llm provider: fail gracefully
-            async with serialized_write() as session:
-                result = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job_id))
-                job = result.scalar_one_or_none()
-                if job and job.status not in ("done", "failed"):
-                    job.status = "failed"
-                    job.failure_error_code = "internal"
-                    job.failure_message = "LLM provider is not configured"
-                    session.add(
-                        SSEEvent(
-                            job_id=job_id,
-                            event_type="status",
-                            data=serialize_event_data({"status": "failed"}),
-                        )
-                    )
-            if sse_coordinator is not None:
-                await sse_coordinator.notify_job_event(job_id)
-            return
-
-        # CPU analysis phase (UNLOCKED - no db_write_lock held)
+        # CPU / LLM analysis phase (UNLOCKED - no db_write_lock held)
         parsed_diff = parse_unified_diff(diff_text)
-        chunk_res = analyze_diff_in_chunks(
-            parsed_diff=parsed_diff,
-            provider=MockProvider(),
-            max_findings=max_findings,
-            chunk_bytes=settings.chunk_bytes,
-        )
+        provider = get_provider(provider_type)
+
+        if provider_type == "llm":
+            chunk_res = await asyncio.to_thread(
+                analyze_diff_in_chunks,
+                parsed_diff=parsed_diff,
+                provider=provider,
+                max_findings=max_findings,
+                chunk_bytes=settings.chunk_bytes,
+            )
+        else:
+            chunk_res = analyze_diff_in_chunks(
+                parsed_diff=parsed_diff,
+                provider=provider,
+                max_findings=max_findings,
+                chunk_bytes=settings.chunk_bytes,
+            )
         input_bytes = len(diff_text.encode("utf-8"))
 
         # Atomic completion persistence (LOCKED)
@@ -223,7 +216,14 @@ async def run_review_job(
         logger.info(f"Review job {job_id} cancelled during application shutdown.")
         raise
     except Exception as exc:
-        logger.exception(f"Unhandled exception during processing of job {job_id}: {exc}")
+        if isinstance(exc, LLMProviderError) or getattr(exc, "sanitized_message", None):
+            logger.warning(
+                "Review job %s failed because of an LLM provider error: %s",
+                job_id,
+                str(exc),
+            )
+        else:
+            logger.exception("Unhandled exception during processing of job %s", job_id)
         did_notify_fail = False
         try:
             async with serialized_write() as session:
@@ -232,7 +232,12 @@ async def run_review_job(
                 if job and job.status not in ("done", "failed"):
                     job.status = "failed"
                     job.failure_error_code = "internal"
-                    job.failure_message = "Job processing failed due to internal error"
+                    failure_msg = (
+                        str(exc)
+                        if (isinstance(exc, LLMProviderError) or getattr(exc, "sanitized_message", None))
+                        else "Job processing failed due to internal error"
+                    )
+                    job.failure_message = failure_msg
                     session.add(
                         SSEEvent(
                             job_id=job_id,
