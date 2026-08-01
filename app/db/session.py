@@ -1,7 +1,7 @@
 import asyncio
 import os
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Optional
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -52,16 +52,46 @@ def create_engine_and_session(database_url: str) -> tuple[AsyncEngine, async_ses
 engine, AsyncSessionLocal = create_engine_and_session(settings.database_url)
 
 # Module-level shared write lock for single-writer serialization
-db_write_lock = asyncio.Lock()
+_db_write_locks: dict[Optional[asyncio.AbstractEventLoop], asyncio.Lock] = {}
+
+
+def get_db_write_lock() -> asyncio.Lock:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+
+    if loop is not None:
+        if loop not in _db_write_locks:
+            _db_write_locks[loop] = asyncio.Lock()
+        return _db_write_locks[loop]
+
+    if None not in _db_write_locks:
+        _db_write_locks[None] = asyncio.Lock()
+    return _db_write_locks[None]
+
+
+class _DbWriteLockProxy:
+    def locked(self) -> bool:
+        return get_db_write_lock().locked()
+
+    async def __aenter__(self):
+        return await get_db_write_lock().__aenter__()
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        return await get_db_write_lock().__aexit__(exc_type, exc_val, exc_tb)
+
+
+db_write_lock = _DbWriteLockProxy()
 
 
 @asynccontextmanager
 async def serialized_write(session_factory: async_sessionmaker[AsyncSession] = AsyncSessionLocal) -> AsyncGenerator[AsyncSession, None]:
     """
-    Async context manager that acquires the single application db_write_lock
-    and yields an active session inside an auto-committed transaction block.
+    Async context manager that acquires the single application write lock
+    for the current event loop and yields an active session inside an auto-committed transaction block.
     """
-    async with db_write_lock:
+    async with get_db_write_lock():
         async with session_factory() as session:
             async with session.begin():
                 yield session
@@ -75,6 +105,14 @@ def _migrate_sqlite_schema(sync_conn) -> None:
         if "diff_text" not in column_names:
             sync_conn.exec_driver_sql(
                 f"ALTER TABLE {table_name} ADD COLUMN diff_text TEXT NOT NULL DEFAULT ''"
+            )
+
+    res_cache = sync_conn.exec_driver_sql("PRAGMA table_info('cache_entries')").fetchall()
+    if res_cache:
+        cache_cols = [row[1] for row in res_cache]
+        if "updated_at" not in cache_cols:
+            sync_conn.exec_driver_sql(
+                "ALTER TABLE cache_entries ADD COLUMN updated_at DATETIME"
             )
 
 

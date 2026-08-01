@@ -276,7 +276,13 @@ async def test_background_task_error_produces_failed_status(client: TestClient, 
     from app.providers.mock import MockProvider
     monkeypatch.setattr(MockProvider, "analyze", broken_analyze)
 
-    res_post = client.post("/v1/reviews", headers=AUTH_HEADERS, json={"diff": MULTI_RULE_DIFF})
+    err_diff = """--- a/src/server.ts
++++ b/src/server.ts
+@@ -1,1 +1,2 @@
+ const a = 1;
++// test provider error crash
+"""
+    res_post = client.post("/v1/reviews", headers=AUTH_HEADERS, json={"diff": err_diff})
     assert res_post.status_code == 202
     job_id = res_post.json()["jobId"]
 

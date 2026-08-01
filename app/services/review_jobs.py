@@ -47,6 +47,8 @@ async def run_review_job(
     job_id: str,
     before_running_gate: Optional[asyncio.Event] = None,
     before_analysis_gate: Optional[asyncio.Event] = None,
+    cache_coordinator: Optional[Any] = None,
+    cache_key: Optional[str] = None,
 ) -> None:
     """
     Background worker that transitions job through queued -> running -> done or failed.
@@ -131,6 +133,9 @@ async def run_review_job(
             job.chunk_count = chunk_res.chunks_count
             job.cache_hit = False
 
+        if cache_coordinator is not None and cache_key is not None:
+            cache_coordinator.notify_key_done(cache_key, job_id)
+
     except asyncio.CancelledError:
         # Intentional application shutdown cancellation: re-raise cleanly
         logger.info(f"Review job {job_id} cancelled during application shutdown.")
@@ -147,6 +152,157 @@ async def run_review_job(
                     job.failure_message = "Job processing failed due to internal error"
         except Exception:
             logger.exception(f"Failed to record failure status for job {job_id}")
+    finally:
+        if cache_coordinator is not None and cache_key is not None:
+            cache_coordinator.notify_key_done(cache_key, job_id)
+
+
+async def run_cache_copy_job(job_id: str, source_job_id: str) -> None:
+    """
+    Lightweight background worker for completed cache hits.
+    Reads source job's findings and usage without invoking MockProvider/LLM,
+    copies FindingRecord rows for new job_id, sets status="done", cache_hit=True.
+    """
+    try:
+        # 1. Update follower status to running
+        async with serialized_write() as session:
+            res = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job_id))
+            job = res.scalar_one_or_none()
+            if not job:
+                return
+            job.status = "running"
+
+        # 2. Fetch source job and findings (UNLOCKED read)
+        async with AsyncSessionLocal() as session:
+            res_source = await session.execute(
+                select(ReviewJob).options(selectinload(ReviewJob.findings)).where(ReviewJob.job_id == source_job_id)
+            )
+            source_job = res_source.scalar_one_or_none()
+            if not source_job or source_job.status != "done":
+                async with serialized_write() as s_fail:
+                    res_f = await s_fail.execute(select(ReviewJob).where(ReviewJob.job_id == job_id))
+                    j_f = res_f.scalar_one_or_none()
+                    if j_f:
+                        j_f.status = "failed"
+                        j_f.failure_error_code = "internal"
+                        j_f.failure_message = "Job processing failed due to internal error"
+                return
+
+            sorted_source_findings = sorted(source_job.findings, key=lambda f: f.ordering_index)
+            input_bytes = source_job.input_bytes
+            chunk_count = source_job.chunk_count
+
+        # 3. Copy findings & set done (LOCKED write)
+        async with serialized_write() as session:
+            res = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job_id))
+            job = res.scalar_one_or_none()
+            if not job:
+                return
+
+            await session.execute(delete(FindingRecord).where(FindingRecord.job_id == job_id))
+
+            for idx, sf in enumerate(sorted_source_findings):
+                session.add(
+                    FindingRecord(
+                        finding_id=sf.finding_id,
+                        job_id=job_id,
+                        rule_id=sf.rule_id,
+                        path=sf.path,
+                        line=sf.line,
+                        severity=sf.severity,
+                        category=sf.category,
+                        title=sf.title,
+                        evidence=sf.evidence,
+                        ordering_index=idx,
+                    )
+                )
+
+            job.status = "done"
+            job.input_bytes = input_bytes
+            job.chunk_count = chunk_count
+            job.cache_hit = True
+
+    except asyncio.CancelledError:
+        logger.info(f"Cache copy job {job_id} cancelled during application shutdown.")
+        raise
+    except Exception as exc:
+        logger.exception(f"Unhandled exception during cache copy of job {job_id}: {exc}")
+        try:
+            async with serialized_write() as session:
+                res = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job_id))
+                job = res.scalar_one_or_none()
+                if job:
+                    job.status = "failed"
+                    job.failure_error_code = "internal"
+                    job.failure_message = "Job processing failed due to internal error"
+        except Exception:
+            logger.exception(f"Failed to record failure status for cache copy job {job_id}")
+
+
+async def run_cache_follower_job(
+    job_id: str,
+    source_job_id: str,
+    cache_key: str,
+    cache_coordinator: Optional[Any] = None,
+) -> None:
+    """
+    Background worker for in-flight cache duplicate requests.
+    Awaits in-flight source job completion (using CacheCoordinator or DB status polling),
+    then copies findings and sets status="done", cache_hit=True.
+    """
+    try:
+        # Update follower status to running
+        async with serialized_write() as session:
+            res = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job_id))
+            job = res.scalar_one_or_none()
+            if not job:
+                return
+            job.status = "running"
+
+        # Wait for source completion via CacheCoordinator if available
+        if cache_coordinator is not None:
+            await cache_coordinator.wait_for_key(cache_key, timeout=30.0)
+
+        # Poll source job status from DB in case event loop restarted or event timed out
+        source_job_status = None
+        for _ in range(50):
+            async with AsyncSessionLocal() as session:
+                res_source = await session.execute(
+                    select(ReviewJob).where(ReviewJob.job_id == source_job_id)
+                )
+                sj = res_source.scalar_one_or_none()
+                if sj and sj.status in ("done", "failed"):
+                    source_job_status = sj.status
+                    break
+            await asyncio.sleep(0.02)
+
+        if source_job_status == "done":
+            await run_cache_copy_job(job_id, source_job_id)
+        else:
+            # Source job failed or timed out: mark follower failed
+            async with serialized_write() as session:
+                res = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job_id))
+                job = res.scalar_one_or_none()
+                if job:
+                    job.status = "failed"
+                    job.failure_error_code = "internal"
+                    job.failure_message = "Job processing failed due to internal error"
+
+    except asyncio.CancelledError:
+        logger.info(f"Cache follower job {job_id} cancelled during application shutdown.")
+        raise
+    except Exception as exc:
+        logger.exception(f"Unhandled exception during cache follower job {job_id}: {exc}")
+        try:
+            async with serialized_write() as session:
+                res = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job_id))
+                job = res.scalar_one_or_none()
+                if job:
+                    job.status = "failed"
+                    job.failure_error_code = "internal"
+                    job.failure_message = "Job processing failed due to internal error"
+        except Exception:
+            logger.exception(f"Failed to record failure status for follower job {job_id}")
 
 
 async def submit_job_to_manager(
@@ -154,6 +310,8 @@ async def submit_job_to_manager(
     job_id: str,
     before_running_gate: Optional[asyncio.Event] = None,
     before_analysis_gate: Optional[asyncio.Event] = None,
+    cache_coordinator: Optional[Any] = None,
+    cache_key: Optional[str] = None,
 ) -> None:
     """
     Submits a queued job to the BackgroundTaskManager.
@@ -166,17 +324,28 @@ async def submit_job_to_manager(
                 j_id,
                 before_running_gate=before_running_gate,
                 before_analysis_gate=before_analysis_gate,
+                cache_coordinator=cache_coordinator,
+                cache_key=cache_key,
             ),
         )
     except Exception as exc:
         logger.exception(f"Scheduling failed for job {job_id}: {exc}")
-        async with serialized_write() as session:
-            result = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job_id))
-            job = result.scalar_one_or_none()
-            if job:
-                job.status = "failed"
-                job.failure_error_code = "internal"
-                job.failure_message = "Task scheduling failed"
+        if cache_coordinator is not None and cache_key is not None:
+            cache_coordinator.notify_key_done(cache_key, job_id)
+        from sqlalchemy import delete
+        from app.db.models import CacheEntry
+        try:
+            async with serialized_write() as session:
+                if cache_key:
+                    await session.execute(delete(CacheEntry).where(CacheEntry.cache_key == cache_key))
+                result = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job_id))
+                job = result.scalar_one_or_none()
+                if job:
+                    job.status = "failed"
+                    job.failure_error_code = "internal"
+                    job.failure_message = "Task scheduling failed"
+        except Exception:
+            pass
         raise
 
 

@@ -77,10 +77,11 @@ class CacheEntry(Base):
 
     cache_key: Mapped[str] = mapped_column(String(64), primary_key=True)
     job_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("jobs.job_id", ondelete="SET NULL"), nullable=True)
-    findings_json: Mapped[str] = mapped_column(Text, nullable=False)
-    input_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
-    chunk_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    findings_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    input_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
 
 
 class IdempotencyRecord(Base):

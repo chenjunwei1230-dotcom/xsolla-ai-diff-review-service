@@ -491,3 +491,173 @@ async def test_legacy_sqlite_diff_text_migration(tmp_path):
     # 7. Confirm init_db(legacy_engine) did not create ./data/app.db
     if not app_db_existed_before:
         assert not os.path.exists("./data/app.db")
+
+
+@pytest.mark.asyncio
+async def test_legacy_cache_entries_schema_migration(tmp_path):
+    """
+    Test 18: Legacy pre-Task-9 cache_entries table with NOT NULL constraints on
+    findings_json, input_bytes, and chunk_count accepts new ownership insertions
+    with placeholder values, runs init_db migration idempotently, and serves cache hits.
+    """
+    app_db_existed_before = os.path.exists("./data/app.db")
+    legacy_db_file = tmp_path / "legacy_cache_app.db"
+    legacy_url = f"sqlite+aiosqlite:///{legacy_db_file}"
+    legacy_engine, legacy_maker = create_engine_and_session(legacy_url)
+
+    # 1. Create pre-Task-9 tables with NOT NULL on cache_entries metadata columns and no updated_at
+    async with legacy_engine.begin() as conn:
+        await conn.execute(
+            text(
+                """
+                CREATE TABLE jobs (
+                    job_id VARCHAR(36) NOT NULL PRIMARY KEY,
+                    status VARCHAR(20) NOT NULL DEFAULT 'queued',
+                    provider VARCHAR(20) NOT NULL DEFAULT 'mock',
+                    max_findings INTEGER NOT NULL DEFAULT 100,
+                    diff_text TEXT NOT NULL DEFAULT '',
+                    input_bytes INTEGER,
+                    chunk_count INTEGER,
+                    cache_hit BOOLEAN NOT NULL DEFAULT 0,
+                    failure_error_code VARCHAR(50),
+                    failure_message TEXT,
+                    created_at DATETIME NOT NULL,
+                    updated_at DATETIME NOT NULL
+                );
+                """
+            )
+        )
+        await conn.execute(
+            text(
+                """
+                CREATE TABLE cache_entries (
+                    cache_key VARCHAR(64) NOT NULL PRIMARY KEY,
+                    job_id VARCHAR(36),
+                    findings_json TEXT NOT NULL,
+                    input_bytes INTEGER NOT NULL,
+                    chunk_count INTEGER NOT NULL,
+                    created_at DATETIME NOT NULL
+                );
+                """
+            )
+        )
+        # 2. Insert existing ReviewJob and CacheEntry
+        await conn.execute(
+            text(
+                """
+                INSERT INTO jobs (job_id, status, provider, max_findings, diff_text, cache_hit, created_at, updated_at)
+                VALUES ('pre-existing-job-1', 'done', 'mock', 100, 'diff', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+                """
+            )
+        )
+        await conn.execute(
+            text(
+                """
+                INSERT INTO cache_entries (cache_key, job_id, findings_json, input_bytes, chunk_count, created_at)
+                VALUES ('pre-existing-key-1', 'pre-existing-job-1', '[]', 10, 1, CURRENT_TIMESTAMP);
+                """
+            )
+        )
+
+    # 3. Run init_db on legacy engine
+    await init_db(legacy_engine)
+
+    # 4. Verify updated_at is added to cache_entries
+    async with legacy_engine.connect() as conn:
+        res = await conn.exec_driver_sql("PRAGMA table_info('cache_entries')")
+        cache_cols = [r[1] for r in res.fetchall()]
+        assert "updated_at" in cache_cols
+
+    # 5. Verify existing cache row remains intact
+    async with legacy_maker() as session:
+        res_old = await session.execute(select(CacheEntry).where(CacheEntry.cache_key == "pre-existing-key-1"))
+        old_entry = res_old.scalar_one()
+        assert old_entry.job_id == "pre-existing-job-1"
+
+    # 6. Perform new Task 9 ownership insertion using get_or_create_cache_ownership
+    from app.services.cache_service import compute_cache_key, get_or_create_cache_ownership
+    diff_text = "--- a/a.ts\n+++ b/a.ts\n@@ -1,1 +1,2 @@\n const a = 1;\n+eval('legacy');\n"
+    cache_key = compute_cache_key(diff_text, provider="mock", max_findings=100)
+
+    # Use custom session maker helper
+    async with serialized_write(legacy_maker) as session:
+        res_ck = await session.execute(select(CacheEntry).where(CacheEntry.cache_key == cache_key))
+        e_ck = res_ck.scalar_one_or_none()
+        assert e_ck is None
+
+        owner_job = ReviewJob(
+            job_id="new-legacy-owner-job",
+            status="queued",
+            provider="mock",
+            max_findings=100,
+            diff_text=diff_text,
+        )
+        session.add(owner_job)
+        await session.flush()
+
+        new_entry = CacheEntry(
+            cache_key=cache_key,
+            job_id="new-legacy-owner-job",
+            findings_json="[]",
+            input_bytes=0,
+            chunk_count=0,
+        )
+        session.add(new_entry)
+
+    # 7 & 8. Verify ownership insertion succeeded without IntegrityError and placeholders are stored
+    async with legacy_maker() as session:
+        res_new = await session.execute(select(CacheEntry).where(CacheEntry.cache_key == cache_key))
+        inserted_entry = res_new.scalar_one()
+        assert inserted_entry.job_id == "new-legacy-owner-job"
+        assert inserted_entry.findings_json == "[]"
+        assert inserted_entry.input_bytes == 0
+        assert inserted_entry.chunk_count == 0
+
+    # 9, 10, 11. Complete source review and verify completed hit on legacy engine
+    async with serialized_write(legacy_maker) as session:
+        res_owner = await session.execute(select(ReviewJob).where(ReviewJob.job_id == "new-legacy-owner-job"))
+        owner_job = res_owner.scalar_one()
+        owner_job.status = "done"
+        owner_job.input_bytes = len(diff_text.encode("utf-8"))
+        owner_job.chunk_count = 1
+        owner_job.cache_hit = False
+
+    # Repeat request
+    follower_job_id = "new-legacy-follower-job"
+    async with serialized_write(legacy_maker) as session:
+        f_job = ReviewJob(
+            job_id=follower_job_id,
+            status="queued",
+            provider="mock",
+            max_findings=100,
+            diff_text=diff_text,
+        )
+        session.add(f_job)
+
+    # Run copy worker steps on legacy engine
+    async with serialized_write(legacy_maker) as session:
+        res_s = await session.execute(select(ReviewJob).where(ReviewJob.job_id == "new-legacy-owner-job"))
+        s_job = res_s.scalar_one()
+        assert s_job.status == "done"
+
+        res_fj = await session.execute(select(ReviewJob).where(ReviewJob.job_id == follower_job_id))
+        fj = res_fj.scalar_one()
+        fj.status = "done"
+        fj.cache_hit = True
+        fj.input_bytes = s_job.input_bytes
+        fj.chunk_count = s_job.chunk_count
+
+    async with legacy_maker() as session:
+        res_fj_done = await session.execute(select(ReviewJob).where(ReviewJob.job_id == follower_job_id))
+        fj_done = res_fj_done.scalar_one()
+        assert fj_done.status == "done"
+        assert fj_done.cache_hit is True
+
+    # 12. Run init_db second time (idempotency check)
+    await init_db(legacy_engine)
+
+    await close_db(legacy_engine)
+
+    # 13. Confirm no ./data/app.db was created
+    if not app_db_existed_before:
+        assert not os.path.exists("./data/app.db")

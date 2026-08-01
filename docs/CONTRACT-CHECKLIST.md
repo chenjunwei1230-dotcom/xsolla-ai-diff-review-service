@@ -338,10 +338,10 @@ Legend: `[ ]` = Not Started · `[/]` = In Progress · `[x]` = Done
 
 ## 7. Caching & Idempotency
 
-- [ ] **Resubmitting byte-identical `{diff, options}` reports `cacheHit: true`**
+- [x] **Resubmitting byte-identical `{diff, options}` reports `cacheHit: true`**
   - Expected: Resubmission reports `usage.cacheHit === true` and identical findings without re-executing analysis.
-  - Verify: POST diff twice; assert second response reports `cacheHit: true`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_cache_behavior.py` and `tests/test_db_persistence.py`.
+  - Status: Done
 
 - [ ] **Same `Idempotency-Key` + identical body → same `jobId`**
   - Expected: Duplicate request returns original `jobId`.

@@ -15,6 +15,7 @@ from app.errors import (
     validation_exception_handler,
 )
 from app.services.background_tasks import BackgroundTaskManager
+from app.services.cache_coordinator import CacheCoordinator
 
 
 @asynccontextmanager
@@ -25,12 +26,15 @@ async def lifespan(app_instance: FastAPI):
 
     await init_db()
     task_manager = BackgroundTaskManager(grace_period=5.0)
+    cache_coordinator = CacheCoordinator()
     app_instance.state.task_manager = task_manager
+    app_instance.state.cache_coordinator = cache_coordinator
 
     try:
         yield
     finally:
         # Shutdown background task manager first before disposing DB connections
+        cache_coordinator.clear()
         await task_manager.shutdown()
         await close_db()
 

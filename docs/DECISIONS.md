@@ -263,3 +263,38 @@ Audit of Task 8 revealed security risks (hardcoded production bearer token defau
 - **Strict Non-Standard JSON Constant Rejection**: Passed `parse_constant=_reject_json_constant` callback to `json.loads` to raise `NonStandardJsonConstantError` on `NaN`, `Infinity`, or `-Infinity`. Catches non-standard JSON constants as HTTP 400 `invalid_json` ("Malformed JSON payload").
 - **Exact Unmatched-Route 404 Envelope**: Standardized HTTP 404 handler in `app/errors.py` to return exact message `"Endpoint not found"` (`{"error": {"code": "not_found", "message": "Endpoint not found"}}`). Job-specific 404s (e.g. unknown job ID) maintain `"Job not found"`. HTTP 405 maintains `"Method not allowed"`.
 - **Idempotent SQLite `diff_text` Migration**: Added `_migrate_sqlite_schema` helper inside `init_db()` in `app/db/session.py`. Inspects SQLite PRAGMA table_info using `ReviewJob.__tablename__` (`jobs`). If `diff_text` column is missing, executes `ALTER TABLE jobs ADD COLUMN diff_text TEXT NOT NULL DEFAULT ''`. Migration is SQLite-specific, preserves existing rows, and runs idempotently without duplicate column errors.
+
+---
+
+## ADR-016 — Task 9 Persistent Result Caching & Single-Flight Coordinator
+
+**Status**: approved
+
+**Context**:
+Task 9 requires persistent caching for accepted review requests. Repeated byte-identical accepted `{diff, options}` requests must reuse prior or in-flight analysis results without re-running provider analysis, returning `"cacheHit": true` on completion.
+
+**Decision**:
+- **Deterministic SHA-256 Cache Key**: `compute_cache_key` composes a versioned length-prefixed binary structure (`v1:len:diff:provider:maxFindings`) hashed with SHA-256. Preserves exact LF/CRLF differences, Unicode code points, and trailing newlines. Resolves omitted options, empty options `{}` and explicit defaults (`provider="mock"`, `max_findings=100`) to identical cache keys.
+- **Distinct Job IDs for Cache Hits**: Every repeated POST receives a new distinct `jobId` returning HTTP 202 `{"jobId": "<new-id>", "status": "queued"}`. Reusing `jobId` is deferred to Task 10 idempotency.
+- **Lightweight Copy Worker**: Completed cache hits execute `run_cache_copy_job` which loads source findings and copies them as new `FindingRecord` rows for the new job, setting `input_bytes`, `chunk_count`, `status="done"`, `cache_hit=True` without calling `MockProvider.analyze`.
+- **Single-Flight Coordinator**: `CacheCoordinator` on `app.state` tracks active `asyncio.Event` objects for in-flight cache keys. Follower jobs wait for source completion without holding database write locks (`db_write_lock`).
+- **Safety Policies**: Failed, missing, or corrupt source jobs are invalidated under `serialized_write()` write lock and never reused.
+- **Dynamic Per-Loop Write Lock**: Updated `db_write_lock` in `app/db/session.py` to use `get_db_write_lock()` per event loop with `_DbWriteLockProxy`, resolving `asyncio.Lock` event loop binding issues across pytest sessions.
+
+---
+
+## ADR-017 — Task 9 Audit Corrections, Legacy Schema Compatibility, Active Owner Tracking & Orphan Recovery
+
+**Status**: approved
+
+**Context**:
+Audit of Task 9 identified two critical runtime defects:
+1. Legacy SQLite databases with pre-Task-9 `cache_entries` tables enforcing `NOT NULL` constraints on `findings_json`, `input_bytes`, and `chunk_count` failed during ownership insertion with `sqlite3.IntegrityError`.
+2. Server restarts while a cache owner job was in `queued` or `running` state left orphaned jobs in DB without an active worker task. Subsequent duplicate requests entered `in_flight_hit`, waited 30s for a nonexistent event, and failed.
+
+**Decision & Implementation**:
+- **Legacy Schema Compatibility & In-Flight Placeholders**: Updated `CacheEntry` model fields (`findings_json`, `input_bytes`, `chunk_count`) with `nullable=False` and non-null defaults (`"[]"`, `0`, `0`). All ownership insertions explicitly write non-null compatibility placeholders (`findings_json="[]"`, `input_bytes=0`, `chunk_count=0`). Completed results are copied from source `ReviewJob` and `FindingRecord` rows, which remain the single authoritative source of truth.
+- **Active Owner Tracking in `CacheCoordinator`**: Extended `CacheCoordinator` to track active source owner tasks (`register_owner`, `unregister_owner`, `is_owner_active`). Active owner registration occurs synchronously inside `get_or_create_cache_ownership` under `serialized_write()`, eliminating any reservation gap.
+- **Orphaned Owner Takeover across Process Restarts**: If a `CacheEntry` points to a `queued` or `running` source job in DB but `CacheCoordinator.is_owner_active` reports `False`, `get_or_create_cache_ownership` atomically marks the old orphaned job as `failed` (`failure_message="Job processing was interrupted"`), repoints `CacheEntry` to a new owner `ReviewJob`, registers the new owner in `CacheCoordinator`, and executes a fresh provider analysis without forcing followers to hang or fail.
+- **Completed Source Integrity Validation**: Added `validate_completed_source_integrity` to verify that `done` source jobs have valid non-null `input_bytes`, `chunk_count >= 1`, and non-negative, unique `ordering_index` values on findings. Corrupt completed sources are rejected, cleared under write lock, and recomputed fresh.
+- **Deterministic Terminal Cleanup**: Ensured `run_review_job` uses a `finally` block to guarantee `cache_coordinator.notify_key_done` is invoked on all terminal paths (completion, exception, cancellation, or scheduling failure). Scheduling failures remove `CacheEntry` immediately so retry requests run as fresh misses.

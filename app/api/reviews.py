@@ -11,9 +11,15 @@ from app.errors import (
     PayloadTooLargeError,
 )
 from app.services.background_tasks import BackgroundTaskManager
+from app.services.cache_coordinator import CacheCoordinator
+from app.services.cache_service import compute_cache_key, get_or_create_cache_ownership
+from app.services.diff_parser import InvalidDiffError as ParserInvalidDiffError, parse_unified_diff
 from app.services.review_jobs import (
     create_queued_job,
     get_job_by_id,
+    run_cache_copy_job,
+    run_cache_follower_job,
+    run_review_job,
     submit_job_to_manager,
 )
 
@@ -34,7 +40,8 @@ async def submit_review(request: Request) -> JSONResponse:
     """
     POST /v1/reviews endpoint.
     Measures raw HTTP request body size, decodes JSON, strictly validates fields,
-    synchronously checks diff parseability, commits queued ReviewJob, schedules background worker,
+    synchronously checks diff parseability, performs cache lookup / creation,
+    commits queued ReviewJob, schedules background worker,
     and returns HTTP 202 {"jobId": "...", "status": "queued"}.
     """
     # 1. Read raw request body bytes exactly once
@@ -88,18 +95,73 @@ async def submit_review(request: Request) -> JSONResponse:
             raise InvalidDiffError("Field 'options.maxFindings' must be a non-negative integer")
         max_findings = mf_val
 
-    # 7. Pre-commit parse check & DB queue transaction
-    job = await create_queued_job(diff_text=diff_val, provider=provider, max_findings=max_findings)
+    # 7. Synchronous pre-commit parse check
+    try:
+        parse_unified_diff(diff_val)
+    except ParserInvalidDiffError as exc:
+        raise InvalidDiffError(str(exc))
 
-    # 8. Schedule background worker
+    # 8. Retrieve cache coordinator and perform Cache lookup & DB queue transaction
     task_manager: BackgroundTaskManager = getattr(request.app.state, "task_manager", None)
     if task_manager is None:
         task_manager = BackgroundTaskManager()
         request.app.state.task_manager = task_manager
 
+    cache_coordinator: Optional[CacheCoordinator] = getattr(request.app.state, "cache_coordinator", None)
+
+    cache_key = compute_cache_key(diff_val, provider=provider, max_findings=max_findings)
+    job, hit_type, source_job_id = await get_or_create_cache_ownership(
+        cache_key=cache_key,
+        diff_text=diff_val,
+        provider=provider,
+        max_findings=max_findings,
+        cache_coordinator=cache_coordinator,
+    )
+
+    # 9. Schedule background worker based on hit_type
     try:
-        await submit_job_to_manager(task_manager, job.job_id)
+        if hit_type == "miss":
+            task_manager.submit_task(
+                job.job_id,
+                lambda j_id: run_review_job(
+                    j_id,
+                    cache_coordinator=cache_coordinator,
+                    cache_key=cache_key,
+                ),
+            )
+        elif hit_type == "completed_hit":
+            task_manager.submit_task(
+                job.job_id,
+                lambda j_id: run_cache_copy_job(j_id, source_job_id),
+            )
+        else:  # hit_type == "in_flight_hit"
+            task_manager.submit_task(
+                job.job_id,
+                lambda j_id: run_cache_follower_job(
+                    j_id,
+                    source_job_id=source_job_id,
+                    cache_key=cache_key,
+                    cache_coordinator=cache_coordinator,
+                ),
+            )
     except Exception:
+        if hit_type == "miss":
+            if cache_coordinator:
+                cache_coordinator.notify_key_done(cache_key, job.job_id)
+            from sqlalchemy import delete, select
+            from app.db.models import CacheEntry, ReviewJob
+            from app.db.session import serialized_write
+            try:
+                async with serialized_write() as session:
+                    await session.execute(delete(CacheEntry).where(CacheEntry.cache_key == cache_key))
+                    res_j = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job.job_id))
+                    j_fail = res_j.scalar_one_or_none()
+                    if j_fail:
+                        j_fail.status = "failed"
+                        j_fail.failure_error_code = "internal"
+                        j_fail.failure_message = "Task scheduling failed"
+            except Exception:
+                pass
         raise InternalError("Failed to schedule background review task")
 
 
