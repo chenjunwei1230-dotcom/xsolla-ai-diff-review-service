@@ -6,7 +6,6 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import selectinload
 
 from app.config import settings
-from app.config import settings
 from app.db.models import FindingRecord, ReviewJob, SSEEvent
 from app.db import session as db_session
 from app.db.session import serialized_write
@@ -15,6 +14,7 @@ from app.providers.mock import MockProvider
 from app.services.background_tasks import BackgroundTaskManager
 from app.services.chunk_analysis import analyze_diff_in_chunks
 from app.services.diff_parser import InvalidDiffError as ParserInvalidDiffError, parse_unified_diff
+from app.services.job_runner import JobRunner
 from app.services.sse_service import serialize_event_data
 
 logger = logging.getLogger(__name__)
@@ -522,6 +522,7 @@ async def run_cache_follower_job(
 async def recover_and_schedule_idempotent_job(
     job: ReviewJob,
     task_manager: BackgroundTaskManager,
+    job_runner: JobRunner,
     cache_coordinator: Optional[Any] = None,
     cache_key: Optional[str] = None,
     sse_coordinator: Optional[Any] = None,
@@ -529,10 +530,10 @@ async def recover_and_schedule_idempotent_job(
     """
     Recovers queued/running idempotent jobs after application restart without an active worker task:
     - Checks job.source_job_id to determine durable role.
-    - If source_job_id IS NULL: verifies CacheEntry, registers owner in coordinator, and schedules run_review_job.
+    - If source_job_id IS NULL: verifies CacheEntry, registers owner in coordinator, and schedules run_review_job via job_runner.
     - If source_job_id IS NOT NULL: verifies source job in DB.
-      - If source is done & valid: schedules run_cache_copy_job.
-      - If source is queued/running: schedules run_cache_follower_job.
+      - If source is done & valid: schedules run_cache_copy_job via job_runner.
+      - If source is queued/running: schedules run_cache_follower_job via job_runner.
       - If source is failed/missing/corrupt: marks job failed with internal error code. NEVER promotes follower to source!
     - If role cannot be proven: marks job failed with internal error code.
     """
@@ -558,7 +559,7 @@ async def recover_and_schedule_idempotent_job(
             # Proven source job
             if cache_coordinator and cache_key:
                 cache_coordinator.register_owner(cache_key, job.job_id)
-            task_manager.submit_task(
+            job_runner.submit(
                 job.job_id,
                 lambda j_id: run_review_job(
                     j_id,
@@ -582,7 +583,7 @@ async def recover_and_schedule_idempotent_job(
                 session.add(new_entry)
             if cache_coordinator and cache_key:
                 cache_coordinator.register_owner(cache_key, job.job_id)
-            task_manager.submit_task(
+            job_runner.submit(
                 job.job_id,
                 lambda j_id: run_review_job(
                     j_id,
@@ -644,7 +645,7 @@ async def recover_and_schedule_idempotent_job(
         return
 
     if source_job.status == "done":
-        task_manager.submit_task(
+        job_runner.submit(
             job.job_id,
             lambda j_id: run_cache_copy_job(
                 j_id,
@@ -658,11 +659,12 @@ async def recover_and_schedule_idempotent_job(
             await recover_and_schedule_idempotent_job(
                 job=source_job,
                 task_manager=task_manager,
+                job_runner=job_runner,
                 cache_coordinator=cache_coordinator,
                 cache_key=cache_key,
                 sse_coordinator=sse_coordinator,
             )
-        task_manager.submit_task(
+        job_runner.submit(
             job.job_id,
             lambda j_id: run_cache_follower_job(
                 j_id,
@@ -674,6 +676,7 @@ async def recover_and_schedule_idempotent_job(
         )
 
 
+
 async def submit_job_to_manager(
     task_manager: BackgroundTaskManager,
     job_id: str,
@@ -683,7 +686,14 @@ async def submit_job_to_manager(
     cache_key: Optional[str] = None,
 ) -> None:
     """
-    Submits a queued job to the BackgroundTaskManager.
+    TEST-ONLY HELPER: Submits a queued job directly to the BackgroundTaskManager,
+    bypassing JobRunner and its concurrency semaphore.
+
+    This is intentional — lifecycle tests (test_review_lifecycle.py, etc.) require
+    fine-grained gate injection (before_running_gate, before_analysis_gate) that
+    works independently of the concurrency limit. Production code must NOT call
+    this function; use job_runner.submit() or _schedule_task() instead.
+
     If task scheduling fails, updates job to failed and re-raises error.
     """
     try:

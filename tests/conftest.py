@@ -15,13 +15,38 @@ from app.db.session import init_db
 
 @pytest.fixture(autouse=True)
 async def setup_test_db():
+    from app.db import session as db_sess_mod
+    orig_engine = db_sess_mod.engine
+    orig_session_factory = db_sess_mod.AsyncSessionLocal
+
     await init_db()
     from app.services.background_tasks import BackgroundTaskManager
     from app.services.cache_coordinator import CacheCoordinator
+    from app.services.job_runner import JobRunner
     from app.services.sse_service import SseEventCoordinator
-    app.state.task_manager = BackgroundTaskManager()
+    from app.config import settings
+
+    fresh_task_manager = BackgroundTaskManager(grace_period=0.5)
+    app.state.task_manager = fresh_task_manager
+    app.state.job_runner = JobRunner(fresh_task_manager, max_concurrent=settings.max_concurrent_jobs)
     app.state.cache_coordinator = CacheCoordinator()
     app.state.sse_coordinator = SseEventCoordinator()
+
+    try:
+        yield
+    finally:
+        if hasattr(app.state, "task_manager") and app.state.task_manager:
+            await app.state.task_manager.shutdown()
+        if hasattr(app.state, "sse_coordinator") and app.state.sse_coordinator:
+            await app.state.sse_coordinator.clear()
+
+        if db_sess_mod.engine is not orig_engine:
+            try:
+                await db_sess_mod.engine.dispose()
+            except Exception:
+                pass
+            db_sess_mod.engine = orig_engine
+            db_sess_mod.AsyncSessionLocal = orig_session_factory
 
 
 @pytest.fixture

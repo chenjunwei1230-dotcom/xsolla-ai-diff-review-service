@@ -374,3 +374,33 @@ Task 12 implements in-process sliding-window rate limiting for `POST /v1/reviews
   - `AuthenticationMiddleware` runs prior to route handlers. Unauthenticated POST requests return HTTP 401 `unauthorized` without consuming rate limiter slots.
 - **Lifespan Lifecycle & App State Integration**:
   - `app.state.rate_limiter` is initialized during `create_app()` and `lifespan` in `app/main.py`, and reset during lifespan shutdown.
+
+---
+
+## ADR-023 — Task 13: Four-Job Concurrency Enforcement via JobRunner
+
+**Status**: approved
+
+**Context**:
+Task 13 requires that at most 4 review jobs execute concurrently (`max_concurrent_jobs = 4` in `Settings`). A fifth job submitted while 4 are running must remain `queued` in the DB (not transition to `running`) until a slot frees up. The constraint must be enforced deterministically and must not rely on sleep-timing in tests.
+
+**Decision & Implementation**:
+- **New class `JobRunner` (`app/services/job_runner.py`)**:
+  - Wraps a `BackgroundTaskManager` with an `asyncio.Semaphore(max_concurrent)`.
+  - `submit(job_id, task_func)` creates a `guarded_task` coroutine that acquires the semaphore **inside** the asyncio Task body before calling `task_func`.
+  - Because the semaphore is acquired inside the Task (not in `submit()`), the HTTP handler returns `202` immediately and the DB row is already `queued` before any slot competition occurs.
+  - The semaphore is always released in the implicit `async with` finally block, even on exception or cancellation — no slot can be leaked.
+- **Semaphore placement**:
+  - Rejected: wrapping `BackgroundTaskManager.submit_task()` itself — would make the HTTP handler block awaiting a slot.
+  - Chosen: wrapping inside `guarded_task()` — HTTP layer is non-blocking; the worker asyncio.Task competes for a slot after creation.
+- **Integration**:
+  - `app.state.job_runner` is initialised alongside `app.state.task_manager` in both `lifespan` and `create_app()` in `app/main.py`.
+  - `conftest.py` reinitialises `app.state.job_runner` per test via the `setup_test_db` fixture for full test isolation.
+  - All three submission paths in `app/api/reviews.py` (`miss`, `completed_hit`, `in_flight_hit`) route through `job_runner.submit()`.
+  - `recover_and_schedule_idempotent_job` requires `job_runner: JobRunner` as a mandatory parameter without fallback to `task_manager.submit_task()`, guaranteeing that all production recovery/rescheduling branches enforce concurrency limits.
+- **Existing helper `submit_job_to_manager`** in `review_jobs.py` is explicitly documented as a test-only helper for lifecycle unit tests that require fine-grained gate injection.
+- **Test strategy** (`tests/test_concurrency.py`):
+  - Uses `asyncio.Event` worker-entered/exited gates and `asyncio.wait_for` with bounded timeouts.
+  - Asserts persisted job DB status (`queued`, `running`) and persisted SSE event history.
+  - Does NOT inspect `semaphore._value` or use repeated `asyncio.sleep(0)` loops.
+  - 10 deterministic test cases covering 4+1 DB-status & SSE enforcement, slot release on success/exception/cancellation, per-instance isolation, settings capacity, idempotency replay, recovery path mandatory job_runner, cache source/follower concurrency & execution limits, and fresh-app restart recovery isolation.

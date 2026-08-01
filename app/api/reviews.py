@@ -127,11 +127,18 @@ async def submit_review(request: Request) -> JSONResponse:
     if header_err == "empty":
         raise InvalidDiffError("Idempotency-Key header value cannot be empty or whitespace-only")
 
-    # 9. Retrieve BackgroundTaskManager & CacheCoordinator
+    # 9. Retrieve BackgroundTaskManager, JobRunner & CacheCoordinator
     task_manager: BackgroundTaskManager = getattr(request.app.state, "task_manager", None)
     if task_manager is None or task_manager.is_shutting_down:
         task_manager = BackgroundTaskManager()
         request.app.state.task_manager = task_manager
+
+    from app.services.job_runner import JobRunner
+    from app.config import settings as _settings
+    job_runner: JobRunner = getattr(request.app.state, "job_runner", None)
+    if job_runner is None:
+        job_runner = JobRunner(task_manager, max_concurrent=_settings.max_concurrent_jobs)
+        request.app.state.job_runner = job_runner
 
     cache_coordinator: Optional[CacheCoordinator] = getattr(request.app.state, "cache_coordinator", None)
 
@@ -161,7 +168,7 @@ async def submit_review(request: Request) -> JSONResponse:
 
         try:
             if hit_type == "miss":
-                task_manager.submit_task(
+                job_runner.submit(
                     job.job_id,
                     lambda j_id: run_review_job(
                         j_id,
@@ -171,7 +178,7 @@ async def submit_review(request: Request) -> JSONResponse:
                     ),
                 )
             elif hit_type == "completed_hit":
-                task_manager.submit_task(
+                job_runner.submit(
                     job.job_id,
                     lambda j_id: run_cache_copy_job(
                         j_id,
@@ -180,7 +187,7 @@ async def submit_review(request: Request) -> JSONResponse:
                     ),
                 )
             else:  # hit_type == "in_flight_hit"
-                task_manager.submit_task(
+                job_runner.submit(
                     job.job_id,
                     lambda j_id: run_cache_follower_job(
                         j_id,
@@ -238,6 +245,7 @@ async def submit_review(request: Request) -> JSONResponse:
                 cache_coordinator=cache_coordinator,
                 cache_key=cache_key,
                 sse_coordinator=sse_coordinator,
+                job_runner=job_runner,
             )
 
 

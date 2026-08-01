@@ -550,6 +550,9 @@ async def test_full_application_restart_lifespan_integration():
                     session.add(SSEEvent(job_id=job_id, event_type="status", data='{"status":"queued"}'))
                     session.add(SSEEvent(job_id=job_id, event_type="status", data='{"status":"running"}'))
 
+        await engine_a.dispose()
+        engine_a = None
+
         # --- APP INSTANCE B ---
         engine_b, session_factory_b = create_engine_and_session(db_url)
         db_sess_mod.engine = engine_b
@@ -560,6 +563,7 @@ async def test_full_application_restart_lifespan_integration():
         async with lifespan(app_b):
             sse_coord_b = app_b.state.sse_coordinator
             task_mgr_b = app_b.state.task_manager
+            job_runner_b = app_b.state.job_runner
             cache_coord_b = app_b.state.cache_coordinator
 
             async with session_factory_b() as session:
@@ -569,6 +573,7 @@ async def test_full_application_restart_lifespan_integration():
             await recover_and_schedule_idempotent_job(
                 job=recovered_job,
                 task_manager=task_mgr_b,
+                job_runner=job_runner_b,
                 cache_coordinator=cache_coord_b,
                 sse_coordinator=sse_coord_b,
             )
@@ -597,6 +602,9 @@ async def test_full_application_restart_lifespan_integration():
                 assert res_stream_b.status_code == 200
                 assert "event: done" in res_stream_b.text
 
+        await engine_b.dispose()
+        engine_b = None
+
         # --- APP INSTANCE C ---
         engine_c, session_factory_c = create_engine_and_session(db_url)
         db_sess_mod.engine = engine_c
@@ -610,7 +618,25 @@ async def test_full_application_restart_lifespan_integration():
                 assert res_stream_c.status_code == 200
                 assert "event: done" in res_stream_c.text
 
+        await engine_c.dispose()
+        engine_c = None
+
     finally:
+        if engine_a is not None:
+            try:
+                await engine_a.dispose()
+            except Exception:
+                pass
+        if engine_b is not None:
+            try:
+                await engine_b.dispose()
+            except Exception:
+                pass
+        if engine_c is not None:
+            try:
+                await engine_c.dispose()
+            except Exception:
+                pass
         db_sess_mod.engine = orig_engine
         db_sess_mod.AsyncSessionLocal = orig_session_factory
         try:
@@ -628,6 +654,9 @@ async def test_failed_job_restart_replay():
     import app.db.session as db_sess_mod
     orig_engine = db_sess_mod.engine
     orig_session_factory = db_sess_mod.AsyncSessionLocal
+
+    engine_a = None
+    engine_b = None
 
     try:
         from app.main import create_app, lifespan
@@ -651,6 +680,9 @@ async def test_failed_job_restart_replay():
                     session.add(SSEEvent(job_id=job_id, event_type="status", data='{"status":"running"}'))
                     session.add(SSEEvent(job_id=job_id, event_type="status", data='{"status":"failed"}'))
 
+        await engine_a.dispose()
+        engine_a = None
+
         # Re-open with App B
         engine_b, session_factory_b = create_engine_and_session(db_url)
         db_sess_mod.engine = engine_b
@@ -665,7 +697,20 @@ async def test_failed_job_restart_replay():
                 assert 'event: status\ndata: {"status":"failed"}' in res.text
                 assert res.text.count('"failed"') == 1
 
+        await engine_b.dispose()
+        engine_b = None
+
     finally:
+        if engine_a is not None:
+            try:
+                await engine_a.dispose()
+            except Exception:
+                pass
+        if engine_b is not None:
+            try:
+                await engine_b.dispose()
+            except Exception:
+                pass
         db_sess_mod.engine = orig_engine
         db_sess_mod.AsyncSessionLocal = orig_session_factory
         try:
@@ -673,6 +718,7 @@ async def test_failed_job_restart_replay():
                 os.unlink(db_file.name)
         except PermissionError:
             pass
+
 
 
 @pytest.mark.asyncio
