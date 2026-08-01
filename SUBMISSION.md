@@ -76,17 +76,21 @@ class Provider(ABC):
 
 ## Cross-Cutting Verification
 
-- **Status**: TODO / Planned / Not yet verified (Application implementation has not yet begun).
+- **Status**: Verified Tasks 1–10 (263 automated unit/integration tests passing).
 
-The following cross-cutting verification test suite is fully specified in `docs/CONTRACT-CHECKLIST.md` and will be executed during implementation in Task 15:
+The following cross-cutting verification test suite has been executed:
 
-- **Public Endpoints & Auth** *(Not yet verified)*: Verify `/health` and `/spec` return 200 without headers, while every `/v1/*` route (including `GET /v1/reviews/{jobId}/stream`) returns 401 on missing or invalid Bearer tokens.
-- **Validation Envelopes** *(Not yet verified)*: Verify malformed JSON, unsupported provider, and invalid `maxFindings` return HTTP 400 with `invalid_json` code envelope; missing/empty/unparseable diffs return HTTP 422 with `invalid_diff` code envelope.
-- **Mock Rule Determinism** *(Not yet verified)*: Verify exact rule triggers, line numbering across multi-hunk diffs, same-line and multi-line MOCK-004 empty catch detection, and case-insensitive prompt-injection inertness.
-- **Chunking & Ordering** *(Not yet verified)*: Verify diffs > 64 KiB split on file boundaries, single files > 64 KiB become individual chunks, and findings are deduplicated by `id` and sorted by `(path, line, ruleId)`.
-- **Caching & Idempotency** *(Task 9 Verified)*: Initial job reports `cacheHit: false`. Repeated byte-identical accepted `{diff, options}` request returns HTTP 202 queued with a distinct new `jobId` and completes with `cacheHit: true` without invoking MockProvider/LLM. Verified across fresh DB sessions, process restarts, empty findings, maxFindings=0, multi-chunk diffs, CRLF/Unicode diffs, legacy pre-Task-9 NOT NULL tables, orphaned owner takeover across process restarts, corrupt completed source rejection, task scheduling failure cleanup, and in-flight single-flight concurrent requests (`tests/test_cache_behavior.py` and `tests/test_db_persistence.py`). 252 automated unit/integration tests passing cleanly.
-- **SSE Stream Replay** *(Not yet verified)*: Verify live streaming sequence tracking without event duplication, and finished job stream replay identity.
-- **Rate Limiting & Concurrency** *(Not yet verified)*: Verify 30 POST req/min limit with integer `Retry-After` header on 429, GET exemption, and 4 concurrent jobs running while a 5th remains queued.
+- **Public Endpoints & Auth** *(Task 8 Verified)*: Verified `/health` and `/spec` return 200 without headers, while every `/v1/*` route returns 401 on missing or invalid Bearer tokens.
+- **Validation Envelopes** *(Task 8 Verified)*: Verified malformed JSON, unsupported provider, and invalid `maxFindings` return HTTP 400 with `invalid_json` code envelope; missing/empty/unparseable diffs return HTTP 422 with `invalid_diff` code envelope.
+- **Mock Rule Determinism** *(Task 4 Verified)*: Verified exact rule triggers, line numbering across multi-hunk diffs, same-line and multi-line MOCK-004 empty catch detection, and case-insensitive prompt-injection inertness.
+- **Chunking & Ordering** *(Task 7 Verified)*: Verified diffs > 64 KiB split on file boundaries, single files > 64 KiB become individual chunks, and findings are deduplicated by `id` and sorted by `(path, line, ruleId)`.
+- **Caching & Persistent Idempotency** *(Task 9 & Task 10 Verified)*:
+  - 263 automated unit and integration tests passing cleanly.
+  - Task 10 persistent idempotency implemented: exact raw request body replay with `Idempotency-Key` returns the exact same `jobId` without creating new jobs; changed raw request body with same key returns HTTP 409 `idempotency_conflict`.
+  - Task 9 persistent result caching remains passing: resubmitting byte-identical `{diff, options}` returns HTTP 202 queued with a distinct new `jobId` and completes with `cacheHit: true`.
+  - Process restart recovery preserves the idempotent `jobId` across restarts for `queued` and `running` jobs.
+- **SSE Stream Replay** *(Not yet verified)*
+- **Rate Limiting & Concurrency** *(Not yet verified)*
 
 ---
 

@@ -106,6 +106,10 @@ def _migrate_sqlite_schema(sync_conn) -> None:
             sync_conn.exec_driver_sql(
                 f"ALTER TABLE {table_name} ADD COLUMN diff_text TEXT NOT NULL DEFAULT ''"
             )
+        if "source_job_id" not in column_names:
+            sync_conn.exec_driver_sql(
+                f"ALTER TABLE {table_name} ADD COLUMN source_job_id VARCHAR(36)"
+            )
 
     res_cache = sync_conn.exec_driver_sql("PRAGMA table_info('cache_entries')").fetchall()
     if res_cache:

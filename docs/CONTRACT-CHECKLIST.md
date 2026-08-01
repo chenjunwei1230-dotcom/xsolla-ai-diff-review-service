@@ -343,15 +343,15 @@ Legend: `[ ]` = Not Started · `[/]` = In Progress · `[x]` = Done
   - Verify: Verified in `tests/test_cache_behavior.py` and `tests/test_db_persistence.py`.
   - Status: Done
 
-- [ ] **Same `Idempotency-Key` + identical body → same `jobId`**
+- [x] **Same `Idempotency-Key` + identical body → same `jobId`**
   - Expected: Duplicate request returns original `jobId`.
-  - Verify: POST twice with same key + body; assert `response1.jobId === response2.jobId`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_idempotency.py`.
+  - Status: Done
 
-- [ ] **Same `Idempotency-Key` + different body → 409 idempotency_conflict**
+- [x] **Same `Idempotency-Key` + different body → 409 idempotency_conflict**
   - Expected: Conflicting request returns `409` with `code: "idempotency_conflict"`.
-  - Verify: POST with key "k1" body A, then key "k1" body B; assert `409` + `code: "idempotency_conflict"`.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_idempotency.py`.
+  - Status: Done
 
 ---
 

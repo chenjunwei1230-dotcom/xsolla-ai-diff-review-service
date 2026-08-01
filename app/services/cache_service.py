@@ -2,6 +2,7 @@ import hashlib
 import uuid
 from typing import Any, Optional, Tuple
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.db.models import CacheEntry, ReviewJob
@@ -70,7 +71,8 @@ def validate_completed_source_integrity(source_job: ReviewJob) -> bool:
     return True
 
 
-async def get_or_create_cache_ownership(
+async def get_or_create_cache_ownership_tx(
+    session: AsyncSession,
     cache_key: str,
     diff_text: str,
     provider: str,
@@ -78,108 +80,123 @@ async def get_or_create_cache_ownership(
     cache_coordinator: Optional[Any] = None,
 ) -> Tuple[ReviewJob, str, str]:
     """
-    Under an atomic serialized write lock:
-    - Checks for an existing CacheEntry.
-    - If found and source job is 'done' with valid integrity: returns (new_job, 'completed_hit', source_job_id).
-    - If found and source job is 'queued'/'running' AND active in coordinator: returns (new_job, 'in_flight_hit', source_job_id).
-    - If found and source job is 'queued'/'running' BUT NOT active in coordinator (orphaned after restart):
-      marks old source failed ("Job processing was interrupted"), repoints CacheEntry to new owner job,
-      registers new owner in coordinator, and returns (new_owner_job, 'miss', new_owner_job_id).
-    - If found but source job is 'failed', corrupt, or missing: clears stale entry.
-    - If miss / repoint: creates owner ReviewJob and CacheEntry with legacy-compatible metadata
-      (findings_json="[]", input_bytes=0, chunk_count=0), registers owner in coordinator,
-      and returns (owner_job, 'miss', owner_job.job_id).
+    Transaction-level helper that checks/creates CacheEntry within an existing AsyncSession transaction:
+    - Sets source_job_id=None for fresh source jobs.
+    - Sets source_job_id=source_job.job_id for cache copies and in-flight followers.
     """
-    async with serialized_write() as session:
-        res = await session.execute(
-            select(CacheEntry).where(CacheEntry.cache_key == cache_key)
+    res = await session.execute(
+        select(CacheEntry).where(CacheEntry.cache_key == cache_key)
+    )
+    entry = res.scalar_one_or_none()
+
+    if entry and entry.job_id:
+        res_source = await session.execute(
+            select(ReviewJob).options(selectinload(ReviewJob.findings)).where(ReviewJob.job_id == entry.job_id)
         )
-        entry = res.scalar_one_or_none()
+        source_job = res_source.scalar_one_or_none()
 
-        if entry and entry.job_id:
-            res_source = await session.execute(
-                select(ReviewJob).options(selectinload(ReviewJob.findings)).where(ReviewJob.job_id == entry.job_id)
-            )
-            source_job = res_source.scalar_one_or_none()
-
-            if source_job:
-                if source_job.status == "done":
-                    if validate_completed_source_integrity(source_job):
-                        new_job_id = str(uuid.uuid4())
-                        new_job = ReviewJob(
-                            job_id=new_job_id,
-                            status="queued",
-                            provider=provider,
-                            max_findings=max_findings,
-                            diff_text=diff_text,
-                        )
-                        session.add(new_job)
-                        return new_job, "completed_hit", source_job.job_id
-                    else:
-                        # Corrupt completed source: do not reuse, delete stale cache entry
-                        await session.delete(entry)
-                        entry = None
-
-                elif source_job.status in ("queued", "running"):
-                    is_active = (
-                        cache_coordinator.is_owner_active(cache_key, source_job.job_id)
-                        if cache_coordinator is not None
-                        else True
+        if source_job:
+            if source_job.status == "done":
+                if validate_completed_source_integrity(source_job):
+                    new_job_id = str(uuid.uuid4())
+                    new_job = ReviewJob(
+                        job_id=new_job_id,
+                        source_job_id=source_job.job_id,
+                        status="queued",
+                        provider=provider,
+                        max_findings=max_findings,
+                        diff_text=diff_text,
                     )
-                    if is_active:
-                        new_job_id = str(uuid.uuid4())
-                        new_job = ReviewJob(
-                            job_id=new_job_id,
-                            status="queued",
-                            provider=provider,
-                            max_findings=max_findings,
-                            diff_text=diff_text,
-                        )
-                        session.add(new_job)
-                        return new_job, "in_flight_hit", source_job.job_id
-                    else:
-                        # Orphaned queued/running source across restart: mark old source failed
-                        source_job.status = "failed"
-                        source_job.failure_error_code = "internal"
-                        source_job.failure_message = "Job processing was interrupted"
-                else:  # source_job.status == "failed"
+                    session.add(new_job)
+                    await session.flush()
+                    return new_job, "completed_hit", source_job.job_id
+                else:
+                    # Corrupt completed source: do not reuse, delete stale cache entry
                     await session.delete(entry)
                     entry = None
-            else:
-                # Missing source job
+
+            elif source_job.status in ("queued", "running"):
+                is_active = (
+                    cache_coordinator.is_owner_active(cache_key, source_job.job_id)
+                    if cache_coordinator is not None
+                    else True
+                )
+                if is_active:
+                    new_job_id = str(uuid.uuid4())
+                    new_job = ReviewJob(
+                        job_id=new_job_id,
+                        source_job_id=source_job.job_id,
+                        status="queued",
+                        provider=provider,
+                        max_findings=max_findings,
+                        diff_text=diff_text,
+                    )
+                    session.add(new_job)
+                    await session.flush()
+                    return new_job, "in_flight_hit", source_job.job_id
+                else:
+                    # Orphaned queued/running source across restart: mark old source failed
+                    source_job.status = "failed"
+                    source_job.failure_error_code = "internal"
+                    source_job.failure_message = "Job processing was interrupted"
+            else:  # source_job.status == "failed"
                 await session.delete(entry)
                 entry = None
+        else:
+            # Missing source job
+            await session.delete(entry)
+            entry = None
 
-        # Create new owner ReviewJob
-        owner_job_id = str(uuid.uuid4())
-        owner_job = ReviewJob(
+    # Create new owner ReviewJob
+    owner_job_id = str(uuid.uuid4())
+    owner_job = ReviewJob(
+        job_id=owner_job_id,
+        source_job_id=None,
+        status="queued",
+        provider=provider,
+        max_findings=max_findings,
+        diff_text=diff_text,
+    )
+    session.add(owner_job)
+    await session.flush()
+
+    if entry:
+        # Repoint existing entry to new owner with legacy-compatible placeholders
+        entry.job_id = owner_job_id
+        entry.findings_json = "[]"
+        entry.input_bytes = 0
+        entry.chunk_count = 0
+    else:
+        new_entry = CacheEntry(
+            cache_key=cache_key,
             job_id=owner_job_id,
-            status="queued",
+            findings_json="[]",
+            input_bytes=0,
+            chunk_count=0,
+        )
+        session.add(new_entry)
+
+    # Synchronously register owner in CacheCoordinator before releasing write lock
+    if cache_coordinator is not None:
+        cache_coordinator.register_owner(cache_key, owner_job_id)
+
+    return owner_job, "miss", owner_job_id
+
+
+async def get_or_create_cache_ownership(
+    cache_key: str,
+    diff_text: str,
+    provider: str,
+    max_findings: int,
+    cache_coordinator: Optional[Any] = None,
+) -> Tuple[ReviewJob, str, str]:
+    """Public wrapper acquiring serialized_write lock when invoked standalone."""
+    async with serialized_write() as session:
+        return await get_or_create_cache_ownership_tx(
+            session=session,
+            cache_key=cache_key,
+            diff_text=diff_text,
             provider=provider,
             max_findings=max_findings,
-            diff_text=diff_text,
+            cache_coordinator=cache_coordinator,
         )
-        session.add(owner_job)
-        await session.flush()
-
-        if entry:
-            # Repoint existing entry to new owner with legacy-compatible placeholders
-            entry.job_id = owner_job_id
-            entry.findings_json = "[]"
-            entry.input_bytes = 0
-            entry.chunk_count = 0
-        else:
-            new_entry = CacheEntry(
-                cache_key=cache_key,
-                job_id=owner_job_id,
-                findings_json="[]",
-                input_bytes=0,
-                chunk_count=0,
-            )
-            session.add(new_entry)
-
-        # Synchronously register owner in CacheCoordinator before releasing write lock
-        if cache_coordinator is not None:
-            cache_coordinator.register_owner(cache_key, owner_job_id)
-
-        return owner_job, "miss", owner_job_id

@@ -10,6 +10,16 @@ os.environ["API_BEARER_TOKEN"] = "test-submission-token"
 
 from fastapi.testclient import TestClient
 from app.main import app
+from app.db.session import init_db
+
+
+@pytest.fixture(autouse=True)
+async def setup_test_db():
+    await init_db()
+    from app.services.background_tasks import BackgroundTaskManager
+    from app.services.cache_coordinator import CacheCoordinator
+    app.state.task_manager = BackgroundTaskManager()
+    app.state.cache_coordinator = CacheCoordinator()
 
 
 @pytest.fixture

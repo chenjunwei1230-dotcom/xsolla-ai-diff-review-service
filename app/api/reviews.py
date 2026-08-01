@@ -101,59 +101,94 @@ async def submit_review(request: Request) -> JSONResponse:
     except ParserInvalidDiffError as exc:
         raise InvalidDiffError(str(exc))
 
-    # 8. Retrieve cache coordinator and perform Cache lookup & DB queue transaction
+    # 8. Extract raw Idempotency-Key header AFTER body and diff validation
+    from app.services.idempotency_service import (
+        compute_header_hash,
+        extract_raw_idempotency_header,
+        submit_review_job_with_race_retry,
+    )
+    from app.services.review_jobs import recover_and_schedule_idempotent_job
+    from sqlalchemy import delete, select
+    from app.db.models import CacheEntry, IdempotencyRecord, ReviewJob
+    from app.db.session import serialized_write
+
+    header_bytes, header_err = extract_raw_idempotency_header(request.scope)
+    if header_err == "duplicate":
+        raise InvalidDiffError("Duplicate Idempotency-Key headers are not allowed")
+    if header_err == "empty":
+        raise InvalidDiffError("Idempotency-Key header value cannot be empty or whitespace-only")
+
+    # 9. Retrieve BackgroundTaskManager & CacheCoordinator
     task_manager: BackgroundTaskManager = getattr(request.app.state, "task_manager", None)
-    if task_manager is None:
+    if task_manager is None or task_manager.is_shutting_down:
         task_manager = BackgroundTaskManager()
         request.app.state.task_manager = task_manager
 
     cache_coordinator: Optional[CacheCoordinator] = getattr(request.app.state, "cache_coordinator", None)
 
-    cache_key = compute_cache_key(diff_val, provider=provider, max_findings=max_findings)
-    job, hit_type, source_job_id = await get_or_create_cache_ownership(
-        cache_key=cache_key,
+    # 10. Atomic combined idempotency & cache submission
+    job, hit_type, source_job_id = await submit_review_job_with_race_retry(
+        header_bytes=header_bytes,
+        body_bytes=body_bytes,
         diff_text=diff_val,
         provider=provider,
         max_findings=max_findings,
         cache_coordinator=cache_coordinator,
+        task_manager=task_manager,
     )
 
-    # 9. Schedule background worker based on hit_type
-    try:
-        if hit_type == "miss":
-            task_manager.submit_task(
-                job.job_id,
-                lambda j_id: run_review_job(
-                    j_id,
-                    cache_coordinator=cache_coordinator,
-                    cache_key=cache_key,
-                ),
-            )
-        elif hit_type == "completed_hit":
-            task_manager.submit_task(
-                job.job_id,
-                lambda j_id: run_cache_copy_job(j_id, source_job_id),
-            )
-        else:  # hit_type == "in_flight_hit"
-            task_manager.submit_task(
-                job.job_id,
-                lambda j_id: run_cache_follower_job(
-                    j_id,
-                    source_job_id=source_job_id,
-                    cache_key=cache_key,
-                    cache_coordinator=cache_coordinator,
-                ),
-            )
-    except Exception:
-        if hit_type == "miss":
+    cache_key = compute_cache_key(diff_val, provider=provider, max_findings=max_findings)
+
+    # 11. Schedule background worker or recover idempotent job
+    if hit_type != "idempotency_replay":
+        try:
+            if hit_type == "miss":
+                task_manager.submit_task(
+                    job.job_id,
+                    lambda j_id: run_review_job(
+                        j_id,
+                        cache_coordinator=cache_coordinator,
+                        cache_key=cache_key,
+                    ),
+                )
+            elif hit_type == "completed_hit":
+                task_manager.submit_task(
+                    job.job_id,
+                    lambda j_id: run_cache_copy_job(j_id, source_job_id),
+                )
+            else:  # hit_type == "in_flight_hit"
+                task_manager.submit_task(
+                    job.job_id,
+                    lambda j_id: run_cache_follower_job(
+                        j_id,
+                        source_job_id=source_job_id,
+                        cache_key=cache_key,
+                        cache_coordinator=cache_coordinator,
+                    ),
+                )
+        except Exception:
+            # Conditional scheduling-failure cleanup: strictly scoped to this failed job
+            await task_manager.release_job(job.job_id)
             if cache_coordinator:
                 cache_coordinator.notify_key_done(cache_key, job.job_id)
-            from sqlalchemy import delete, select
-            from app.db.models import CacheEntry, ReviewJob
-            from app.db.session import serialized_write
+
+            header_hash = compute_header_hash(header_bytes) if header_bytes else None
             try:
                 async with serialized_write() as session:
-                    await session.execute(delete(CacheEntry).where(CacheEntry.cache_key == cache_key))
+                    if header_hash:
+                        await session.execute(
+                            delete(IdempotencyRecord).where(
+                                IdempotencyRecord.idempotency_key == header_hash,
+                                IdempotencyRecord.job_id == job.job_id,
+                            )
+                        )
+                    if hit_type == "miss":
+                        await session.execute(
+                            delete(CacheEntry).where(
+                                CacheEntry.cache_key == cache_key,
+                                CacheEntry.job_id == job.job_id,
+                            )
+                        )
                     res_j = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job.job_id))
                     j_fail = res_j.scalar_one_or_none()
                     if j_fail:
@@ -162,7 +197,16 @@ async def submit_review(request: Request) -> JSONResponse:
                         j_fail.failure_message = "Task scheduling failed"
             except Exception:
                 pass
-        raise InternalError("Failed to schedule background review task")
+            raise InternalError("Failed to schedule background review task")
+    else:
+        # Replay case: if queued or running after process restart without an active worker task
+        if job.status in ("queued", "running") and not await task_manager.is_job_active(job.job_id):
+            await recover_and_schedule_idempotent_job(
+                job=job,
+                task_manager=task_manager,
+                cache_coordinator=cache_coordinator,
+                cache_key=cache_key,
+            )
 
 
     return JSONResponse(

@@ -298,3 +298,25 @@ Audit of Task 9 identified two critical runtime defects:
 - **Orphaned Owner Takeover across Process Restarts**: If a `CacheEntry` points to a `queued` or `running` source job in DB but `CacheCoordinator.is_owner_active` reports `False`, `get_or_create_cache_ownership` atomically marks the old orphaned job as `failed` (`failure_message="Job processing was interrupted"`), repoints `CacheEntry` to a new owner `ReviewJob`, registers the new owner in `CacheCoordinator`, and executes a fresh provider analysis without forcing followers to hang or fail.
 - **Completed Source Integrity Validation**: Added `validate_completed_source_integrity` to verify that `done` source jobs have valid non-null `input_bytes`, `chunk_count >= 1`, and non-negative, unique `ordering_index` values on findings. Corrupt completed sources are rejected, cleared under write lock, and recomputed fresh.
 - **Deterministic Terminal Cleanup**: Ensured `run_review_job` uses a `finally` block to guarantee `cache_coordinator.notify_key_done` is invoked on all terminal paths (completion, exception, cancellation, or scheduling failure). Scheduling failures remove `CacheEntry` immediately so retry requests run as fresh misses.
+
+---
+
+## ADR-018 — Task 10 Persistent Idempotency-Key Handling and Restart Recovery
+
+**Status**: approved
+
+**Context**:
+Task 10 implements the persistent `Idempotency-Key` contract for `POST /v1/reviews`. Requests including an `Idempotency-Key` header must handle exact body replays by returning the original `jobId`, detect raw request body conflicts with HTTP 409 `idempotency_conflict`, survive process restarts without generating duplicate background workers, and coordinate atomically with Task 9 result caching.
+
+**Decision & Implementation**:
+- **SHA-256 Hash Storage**: The exact raw `Idempotency-Key` header string bytes are SHA-256 hashed (`compute_header_hash`) into a 64-character hex string stored in `IdempotencyRecord.idempotency_key`. The exact raw HTTP request body bytes are SHA-256 hashed (`compute_body_hash`) into a 64-character hex string stored in `IdempotencyRecord.request_hash`. The existing `IdempotencyRecord` schema (`idempotency_key String(255)`, `request_hash String(64)`, `job_id String(36)`) is preserved without table structure modifications.
+- **Exact Replay & Body Conflict Behavior**:
+  - Replaying the same `Idempotency-Key` header with byte-identical raw HTTP request body returns HTTP `202 queued` with the exact same `jobId` created by the initial request. Replay creates no new `ReviewJob` and does not alter `cacheHit`.
+  - Replaying the same `Idempotency-Key` header with a different raw HTTP request body returns HTTP `409` with error code `"idempotency_conflict"`.
+  - Validation precedence: Authentication (401), authorization, and payload size enforcement (413) occur before idempotency processing. Idempotency evaluation occurs before JSON/diff validation, returning 409 `idempotency_conflict` for conflicting bodies even if the secondary payload body is malformed JSON or an invalid diff.
+- **Durable `source_job_id` Role Semantics**: Added nullable `source_job_id String(36)` to `ReviewJob`. For primary source jobs, `source_job_id` is `NULL`. For cache copy or follower jobs, `source_job_id` points to the primary source `ReviewJob`. For idempotency replay requests, `source_job_id` retains the job's original role without alteration.
+- **Single-Worker Protection via `JobExecutionRegistry`**: `BackgroundTaskManager` utilizes `JobExecutionRegistry` to track active in-memory background worker executions. Process restart recovery for `queued` or `running` jobs re-submits worker execution while `JobExecutionRegistry` guarantees that exactly one active worker task executes per `jobId`.
+- **Atomic Combined Idempotency & Cache Transaction**: Idempotency record creation, initial cache ownership reservation, and `ReviewJob` creation are executed inside a single `serialized_write()` database transaction block.
+- **Scheduling-Failure Cleanup**: If background task submission fails, `reviews.py` cleans up the reserved job, releases in-flight coordinator locks, deletes the `IdempotencyRecord` matching `(idempotency_key == header_hash, job_id == failed_job_id)` and `CacheEntry` matching `(cache_key == cache_key, job_id == failed_job_id)` targeted specifically to the failed job, and updates the `ReviewJob` status to `failed`.
+- **Restart Recovery**: Interrupted jobs in `queued` or `running` state upon server restart are recovered upon subsequent replay requests under the same `jobId` without creating duplicate jobs.
+- **Scope Restriction**: Features designated for Task 11 (SSE enhancements, rate limiting adjustments, LLM integration, Docker containerization) are strictly excluded from Task 10.

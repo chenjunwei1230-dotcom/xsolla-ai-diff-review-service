@@ -21,6 +21,7 @@ class ReviewJob(Base):
     __tablename__ = "jobs"
 
     job_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    source_job_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="queued", index=True)
     provider: Mapped[str] = mapped_column(String(20), nullable=False, default="mock")
     max_findings: Mapped[int] = mapped_column(Integer, nullable=False, default=100)

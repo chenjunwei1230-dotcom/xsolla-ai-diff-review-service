@@ -305,6 +305,130 @@ async def run_cache_follower_job(
             logger.exception(f"Failed to record failure status for follower job {job_id}")
 
 
+async def recover_and_schedule_idempotent_job(
+    job: ReviewJob,
+    task_manager: BackgroundTaskManager,
+    cache_coordinator: Optional[Any] = None,
+    cache_key: Optional[str] = None,
+) -> None:
+    """
+    Recovers queued/running idempotent jobs after application restart without an active worker task:
+    - Checks job.source_job_id to determine durable role.
+    - If source_job_id IS NULL: verifies CacheEntry, registers owner in coordinator, and schedules run_review_job.
+    - If source_job_id IS NOT NULL: verifies source job in DB.
+      - If source is done & valid: schedules run_cache_copy_job.
+      - If source is queued/running: schedules run_cache_follower_job.
+      - If source is failed/missing/corrupt: marks job failed with internal error code. NEVER promotes follower to source!
+    - If role cannot be proven: marks job failed with internal error code.
+    """
+    if await task_manager.is_job_active(job.job_id):
+        return
+
+    reserved = await task_manager.reserve_job(job.job_id)
+    if not reserved:
+        return
+
+    if cache_key is None and job.diff_text:
+        from app.services.cache_service import compute_cache_key
+        cache_key = compute_cache_key(job.diff_text, provider=job.provider, max_findings=job.max_findings)
+
+    # 1. Source Job Recovery (source_job_id IS NULL)
+    if job.source_job_id is None:
+        async with AsyncSessionLocal() as session:
+            from app.db.models import CacheEntry
+            res_c = await session.execute(select(CacheEntry).where(CacheEntry.cache_key == cache_key))
+            c_entry = res_c.scalar_one_or_none()
+
+        if c_entry and c_entry.job_id == job.job_id:
+            # Proven source job
+            if cache_coordinator and cache_key:
+                cache_coordinator.register_owner(cache_key, job.job_id)
+            task_manager.submit_task(
+                job.job_id,
+                lambda j_id: run_review_job(
+                    j_id,
+                    cache_coordinator=cache_coordinator,
+                    cache_key=cache_key,
+                ),
+            )
+            return
+        elif not c_entry:
+            # Re-create missing CacheEntry pointing to job as owner
+            async with serialized_write() as session:
+                from app.db.models import CacheEntry
+                new_entry = CacheEntry(
+                    cache_key=cache_key,
+                    job_id=job.job_id,
+                    findings_json="[]",
+                    input_bytes=0,
+                    chunk_count=0,
+                )
+                session.add(new_entry)
+            if cache_coordinator and cache_key:
+                cache_coordinator.register_owner(cache_key, job.job_id)
+            task_manager.submit_task(
+                job.job_id,
+                lambda j_id: run_review_job(
+                    j_id,
+                    cache_coordinator=cache_coordinator,
+                    cache_key=cache_key,
+                ),
+            )
+            return
+        else:
+            # CacheEntry points to another job, but source_job_id is NULL -> role unresolvable!
+            await task_manager.release_job(job.job_id)
+            async with serialized_write() as session:
+                res_j = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job.job_id))
+                j_f = res_j.scalar_one_or_none()
+                if j_f:
+                    j_f.status = "failed"
+                    j_f.failure_error_code = "internal"
+                    j_f.failure_message = "Corrupt or unresolvable job role"
+            return
+
+    # 2. Cache Copy / Follower Recovery (source_job_id IS NOT NULL)
+    source_job_id = job.source_job_id
+    async with AsyncSessionLocal() as session:
+        res_s = await session.execute(select(ReviewJob).where(ReviewJob.job_id == source_job_id))
+        source_job = res_s.scalar_one_or_none()
+
+    if not source_job or source_job.status == "failed":
+        await task_manager.release_job(job.job_id)
+        async with serialized_write() as session:
+            res_j = await session.execute(select(ReviewJob).where(ReviewJob.job_id == job.job_id))
+            j_f = res_j.scalar_one_or_none()
+            if j_f:
+                j_f.status = "failed"
+                j_f.failure_error_code = "internal"
+                j_f.failure_message = "Job processing failed due to internal error"
+        return
+
+    if source_job.status == "done":
+        task_manager.submit_task(
+            job.job_id,
+            lambda j_id: run_cache_copy_job(j_id, source_job_id),
+        )
+    else:  # source_job.status in ("queued", "running")
+        # Ensure source job is active or recovered
+        if not await task_manager.is_job_active(source_job.job_id):
+            await recover_and_schedule_idempotent_job(
+                job=source_job,
+                task_manager=task_manager,
+                cache_coordinator=cache_coordinator,
+                cache_key=cache_key,
+            )
+        task_manager.submit_task(
+            job.job_id,
+            lambda j_id: run_cache_follower_job(
+                j_id,
+                source_job_id=source_job_id,
+                cache_key=cache_key,
+                cache_coordinator=cache_coordinator,
+            ),
+        )
+
+
 async def submit_job_to_manager(
     task_manager: BackgroundTaskManager,
     job_id: str,
