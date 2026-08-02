@@ -2,7 +2,7 @@
 
 ## Service Details
 
-- **Base URL**: http://localhost:8000
+- **Base URL**: https://xsolla-ai-diff-review-service-production.up.railway.app
 - **Bearer token**: Provided separately in the submission email and configured server-side via `API_BEARER_TOKEN`.
 - **Repository URL**: https://github.com/chenjunwei1230-dotcom/xsolla-ai-diff-review-service.git
 
