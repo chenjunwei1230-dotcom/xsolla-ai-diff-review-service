@@ -308,30 +308,30 @@ Legend: `[ ]` = Not Started · `[/]` = In Progress · `[x]` = Done
 
 ## 6. Ordering, Deduplication, and Chunking
 
-- [/] **Findings ordered by `path` (lexicographic), `line` (ascending), `ruleId` (lexicographic)**
+- [x] **Findings ordered by `path` (lexicographic), `line` (ascending), `ruleId` (lexicographic)**
   - Expected: Ordering strictly follows `(path, line, ruleId)`.
-  - Verify: Verified in `tests/test_finding_finalizer.py`.
-  - Status: In Progress (Pipeline implementation completed in Task 6; API integration in Task 8)
+  - Verify: Verified in `tests/test_finding_finalizer.py` and `tests/test_contract_suite.py`.
+  - Status: Done
 
-- [/] **Deduplication by `id` (`<ruleId>:<path>:<line>`)**
+- [x] **Deduplication by `id` (`<ruleId>:<path>:<line>`)**
   - Expected: Duplicate findings sharing exact `id` are removed.
   - Verify: Verified in `tests/test_finding_finalizer.py`.
-  - Status: In Progress (Pipeline implementation completed in Task 6; API integration in Task 8)
+  - Status: Done
 
-- [/] **`maxFindings` truncates ordered list while `usage` reflects full scan**
+- [x] **`maxFindings` truncates ordered list while `usage` reflects full scan**
   - Expected: Result list length <= `maxFindings`, while `usage.inputBytes` and `usage.chunks` reflect full diff scan.
-  - Verify: Verified in `tests/test_finding_finalizer.py`.
-  - Status: In Progress (Pipeline implementation completed in Task 6; API integration in Task 8)
+  - Verify: Verified in `tests/test_finding_finalizer.py` and `tests/test_contract_suite.py`.
+  - Status: Done
 
-- [/] **Diffs over 64 KiB split into chunks strictly on file boundaries**
+- [x] **Diffs over 64 KiB split into chunks strictly on file boundaries**
   - Expected: Diffs > 65,536 bytes split on file boundaries without splitting single files across chunks.
-  - Verify: Verified unit & integration testing in `tests/test_diff_chunker.py`.
-  - Status: In Progress (Chunker engine completed in Task 7; API usage.chunks integration in Task 8)
+  - Verify: Verified in `tests/test_diff_chunker.py`.
+  - Status: Done
 
-- [/] **Single file over 64 KiB becomes its own chunk**
+- [x] **Single file over 64 KiB becomes its own chunk**
   - Expected: Single file > 65,536 bytes forms 1 isolated chunk.
-  - Verify: Verified unit & integration testing in `tests/test_diff_chunker.py`.
-  - Status: In Progress (Chunker engine completed in Task 7; API usage.chunks integration in Task 8)
+  - Verify: Verified in `tests/test_diff_chunker.py`.
+  - Status: Done
 
 
 ---
@@ -396,15 +396,15 @@ Legend: `[ ]` = Not Started · `[/]` = In Progress · `[x]` = Done
   - Verify: Verified in `tests/test_rate_limiting.py`.
   - Status: Done
 
-- [ ] **At least 4 jobs process concurrently**
+- [x] **At least 4 jobs process concurrently**
   - Expected: 4 simultaneously submitted jobs enter `running` state concurrently.
-  - Verify: Submit 4 jobs; poll status; assert all 4 in `running` state.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_concurrency.py`.
+  - Status: Done
 
-- [ ] **5th queued job returns 202 queued without failing**
+- [x] **5th queued job returns 202 queued without failing**
   - Expected: 5th job returns `202 queued` and executes when semaphore slot frees up.
-  - Verify: Submit 5 jobs; assert 5th returns `202 queued` and completes when slot opens.
-  - Status: Not Started
+  - Verify: Verified in `tests/test_concurrency.py`.
+  - Status: Done
 
 ---
 
